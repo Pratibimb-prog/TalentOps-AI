@@ -48,7 +48,7 @@ async def client():
         yield ac
 
 # ---------------------------------------------------------------------------
-# Tests — single resume (backward-compat behaviour)
+# Tests — upload and analysis
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -73,17 +73,6 @@ async def test_same_documents_produce_same_analysis_id(client: httpx.AsyncClient
     assert id1 == id2
 
 @pytest.mark.asyncio
-async def test_score_single_candidate(client: httpx.AsyncClient):
-    resume = _make_file("skillA skillB skillC")
-    jd = _make_file("skillB skillC skillD")
-    upload = await client.post("/upload", files=_upload_files(resume, jd))
-    aid = upload.json()["analyses"][0]["analysis_id"]
-    score_resp = await client.post("/score", json={"analysis_id": aid})
-    assert score_resp.status_code == 200
-    # Overlap: skillB, skillC => 2/3 jd keywords => score ~ 6.67
-    assert score_resp.json()["score"] == pytest.approx(6.67, rel=1e-2)
-
-@pytest.mark.asyncio
 async def test_changing_document_invalidates_cache(client: httpx.AsyncClient):
     r1 = _make_file("A B C")
     jd = _make_file("X Y Z")
@@ -92,19 +81,6 @@ async def test_changing_document_invalidates_cache(client: httpx.AsyncClient):
     id2 = (await client.post("/upload", files=_upload_files(r2, jd))).json()["analyses"][0]["analysis_id"]
     assert id1 != id2
     assert (await client.get(f"/analysis/{id1}")).status_code == 404
-
-@pytest.mark.asyncio
-async def test_roadmap_time_type(client: httpx.AsyncClient):
-    resume = _make_file("python java")
-    jd = _make_file("python")
-    upload = await client.post("/upload", files=_upload_files(resume, jd))
-    aid = upload.json()["analyses"][0]["analysis_id"]
-    roadmap_resp = await client.post("/roadmap", json={"analysis_id": aid, "time_available": 3})
-    assert roadmap_resp.status_code == 200
-    data = roadmap_resp.json()
-    assert len(data["roadmap"]) == 3
-    for key in data["roadmap"]:
-        assert key.startswith("hour_")
 
 @pytest.mark.asyncio
 async def test_invalid_json_returns_clear_error(client: httpx.AsyncClient):
@@ -123,8 +99,77 @@ async def test_docx_upload(client: httpx.AsyncClient):
     assert "python" in data["resume_keywords"]
     assert "developer" in data["resume_keywords"]
 
+@pytest.mark.asyncio
+async def test_roadmap_time_type(client: httpx.AsyncClient):
+    resume = _make_file("python java")
+    jd = _make_file("python")
+    upload = await client.post("/upload", files=_upload_files(resume, jd))
+    aid = upload.json()["analyses"][0]["analysis_id"]
+    roadmap_resp = await client.post("/roadmap", json={"analysis_id": aid, "time_available": 3})
+    assert roadmap_resp.status_code == 200
+    data = roadmap_resp.json()
+    assert len(data["roadmap"]) == 3
+    for key in data["roadmap"]:
+        assert key.startswith("hour_")
+
 # ---------------------------------------------------------------------------
-# Tests — multiple resumes (per-candidate scoring)
+# Tests — semantic scoring
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_score_returns_valid_structure(client: httpx.AsyncClient):
+    """Score response has the expected fields including keyword details."""
+    resume = _make_file("experienced python data scientist with machine learning")
+    jd = _make_file("looking for python data scientist with deep learning")
+    upload = await client.post("/upload", files=_upload_files(resume, jd))
+    aid = upload.json()["analyses"][0]["analysis_id"]
+    score_resp = await client.post("/score", json={"analysis_id": aid})
+    assert score_resp.status_code == 200
+    payload = score_resp.json()
+    # Score should be between 0 and 10
+    assert 0 <= payload["score"] <= 10
+    details = payload["details"]
+    assert "matched_keywords" in details
+    assert "missing_keywords" in details
+    assert "keyword_overlap_ratio" in details
+    assert "resume_keyword_count" in details
+    assert "job_description_keyword_count" in details
+
+@pytest.mark.asyncio
+async def test_similar_resume_scores_higher_than_unrelated(client: httpx.AsyncClient):
+    """A resume closely matching the JD should score higher than an unrelated one."""
+    good_resume = _make_file(
+        "Senior Python developer with 5 years experience in Django REST APIs and PostgreSQL databases",
+        filename="good.txt",
+    )
+    bad_resume = _make_file(
+        "Professional pastry chef experienced in French cuisine and bakery management",
+        filename="bad.txt",
+    )
+    jd = _make_file(
+        "We are hiring a Python backend developer skilled in Django and PostgreSQL",
+        filename="jd.txt",
+    )
+    upload = await client.post("/upload", files=_upload_files([good_resume, bad_resume], jd))
+    analyses = upload.json()["analyses"]
+    ids = [a["analysis_id"] for a in analyses]
+    score_resp = await client.post("/score-all", json={"analysis_ids": ids})
+    scores = score_resp.json()["scores"]
+    assert scores[0]["score"] > scores[1]["score"], "Matching resume should score higher"
+
+@pytest.mark.asyncio
+async def test_identical_texts_score_max(client: httpx.AsyncClient):
+    """Identical resume and JD text should produce a perfect or near-perfect score."""
+    text = "Python developer with experience in machine learning and data pipelines"
+    resume = _make_file(text)
+    jd = _make_file(text)
+    upload = await client.post("/upload", files=_upload_files(resume, jd))
+    aid = upload.json()["analyses"][0]["analysis_id"]
+    score_resp = await client.post("/score", json={"analysis_id": aid})
+    assert score_resp.json()["score"] >= 9.5  # should be ~10.0
+
+# ---------------------------------------------------------------------------
+# Tests — multiple resumes (per-candidate)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -136,43 +181,24 @@ async def test_multiple_resumes_return_separate_analyses(client: httpx.AsyncClie
     assert resp.status_code == 200
     analyses = resp.json()["analyses"]
     assert len(analyses) == 2
-    # Each candidate has their own analysis_id
     assert analyses[0]["analysis_id"] != analyses[1]["analysis_id"]
-    # Candidate names come from filenames
     assert analyses[0]["candidate"] == "alice.txt"
     assert analyses[1]["candidate"] == "bob.txt"
-    # Keywords are NOT merged — each candidate has only their own
+    # Keywords are NOT merged
     assert "python" in analyses[0]["data"]["resume_keywords"]
     assert "python" not in analyses[1]["data"]["resume_keywords"]
     assert "react" in analyses[1]["data"]["resume_keywords"]
 
 @pytest.mark.asyncio
-async def test_score_all_candidates(client: httpx.AsyncClient):
-    r1 = _make_file("python django")       # matches 1 of 3 jd kw
-    r2 = _make_file("python react angular") # matches 3 of 3 jd kw
-    jd = _make_file("python react angular")
+async def test_score_all_ranks_correctly(client: httpx.AsyncClient):
+    """Score-all should rank a perfect-match resume above a partial match."""
+    r1 = _make_file("python developer")                     # partial match
+    r2 = _make_file("python react angular web developer")   # closer match
+    jd = _make_file("python react angular web developer")
     upload = await client.post("/upload", files=_upload_files([r1, r2], jd))
     analyses = upload.json()["analyses"]
     ids = [a["analysis_id"] for a in analyses]
     score_resp = await client.post("/score-all", json={"analysis_ids": ids})
-    assert score_resp.status_code == 200
     scores = score_resp.json()["scores"]
     assert len(scores) == 2
-    # Second candidate should score higher (perfect match)
     assert scores[1]["score"] > scores[0]["score"]
-    assert scores[1]["score"] == pytest.approx(10.0, rel=1e-2)
-
-@pytest.mark.asyncio
-async def test_individual_score_after_multi_upload(client: httpx.AsyncClient):
-    """Each candidate can be scored individually via /score."""
-    r1 = _make_file("skillA skillB skillC")
-    r2 = _make_file("skillX skillY skillZ")
-    jd = _make_file("skillB skillC skillD")
-    upload = await client.post("/upload", files=_upload_files([r1, r2], jd))
-    analyses = upload.json()["analyses"]
-    # Score candidate 1 — overlap: skillB, skillC => 2/3 => 6.67
-    s1 = await client.post("/score", json={"analysis_id": analyses[0]["analysis_id"]})
-    assert s1.json()["score"] == pytest.approx(6.67, rel=1e-2)
-    # Score candidate 2 — overlap: none => 0
-    s2 = await client.post("/score", json={"analysis_id": analyses[1]["analysis_id"]})
-    assert s2.json()["score"] == pytest.approx(0.0)
