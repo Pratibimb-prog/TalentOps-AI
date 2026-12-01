@@ -1,6 +1,5 @@
 import streamlit as st
 import httpx
-import json
 
 API_URL = "http://127.0.0.1:8000"
 
@@ -56,37 +55,6 @@ if "analyses" in st.session_state:
             st.session_state.scores = scores
         except httpx.HTTPError as e:
             st.error(f"Score request failed: {e}")
-
-    # --- Per-candidate roadmap ---
-    candidate_options = {
-        (a.get("candidate") or a["analysis_id"]): a["analysis_id"] for a in analyses
-    }
-    selected_candidate = st.selectbox("Select candidate for roadmap", list(candidate_options.keys()))
-    time_days = st.number_input("Time Available (days)", min_value=1, max_value=30, value=1)
-    if st.button("Generate Roadmap"):
-        try:
-            time_hours = int(time_days) * 24
-            analysis_id = candidate_options[selected_candidate]
-            resp = httpx.post(
-                f"{API_URL}/roadmap",
-                json={"analysis_id": analysis_id, "time_available": time_hours},
-            )
-            resp.raise_for_status()
-            roadmap = resp.json().get("roadmap")
-            # Generate a friendly summary via Ollama
-            ollama_resp = httpx.post(
-                "http://localhost:11434/api/generate",
-                json={
-                    "model": "llama3",
-                    "prompt": f"Summarize the following CV‑Guru roadmap in plain English. Provide a short paragraph per day. Roadmap data: {json.dumps(roadmap)}",
-                },
-                timeout=60,
-            )
-            ollama_resp.raise_for_status()
-            summary = ollama_resp.json().get("response", "(no summary returned)")
-            st.write(summary)
-        except httpx.HTTPError as e:
-            st.error(f"Roadmap request failed: {e}")
 
 # ---------------------------------------------------------------------------
 # OpenRouter LLM Chat Box
