@@ -202,3 +202,48 @@ async def test_score_all_ranks_correctly(client: httpx.AsyncClient):
     scores = score_resp.json()["scores"]
     assert len(scores) == 2
     assert scores[1]["score"] > scores[0]["score"]
+
+# ---------------------------------------------------------------------------
+# Tests — OpenRouter chat
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_chat_missing_api_key_returns_400(client: httpx.AsyncClient, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "your_openrouter_api_key_here")
+    resp = await client.post("/chat", json={"messages": [{"role": "user", "content": "Hello"}]})
+    assert resp.status_code == 400
+    assert "OPENROUTER_API_KEY" in resp.json()["detail"]
+
+@pytest.mark.asyncio
+async def test_chat_with_mocked_openrouter(client: httpx.AsyncClient, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+    captured = {}
+
+    async def fake_chat(messages, model=None, system_prompt=None):
+        captured["messages"] = messages
+        captured["model"] = model
+        captured["system_prompt"] = system_prompt
+        return {"reply": "Alice is a strong Python match.", "model": model or "default-model"}
+
+    monkeypatch.setattr("app.api.chat_with_openrouter", fake_chat)
+
+    # Upload a resume and JD so we can also test passing analysis_ids context
+    r1 = _make_file("Alice Python Django developer", filename="alice.txt")
+    jd = _make_file("Looking for Python Django developer", filename="jd.txt")
+    upload = await client.post("/upload", files=_upload_files(r1, jd))
+    aid = upload.json()["analyses"][0]["analysis_id"]
+
+    resp = await client.post(
+        "/chat",
+        json={
+            "messages": [{"role": "user", "content": "Who fits best?"}],
+            "model": "openai/gpt-4o-mini",
+            "analysis_ids": [aid],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["reply"] == "Alice is a strong Python match."
+    assert body["model"] == "openai/gpt-4o-mini"
+    assert captured["system_prompt"] is not None
+    assert "alice.txt" in captured["system_prompt"]

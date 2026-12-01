@@ -10,3 +10,4 @@ pypdf
 python-docx
 sentence-transformers
 numpy
+python-dotenv

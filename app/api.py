@@ -1,10 +1,12 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from pydantic import BaseModel, Field
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
+import httpx
 
 from .services.analysis import get_analysis, invalidate_cache, cached_results
 from .services.scoring import calculate_score
 from .services.roadmap import generate_roadmap
+from .services.chat import chat_with_openrouter
 
 router = APIRouter()
 
@@ -46,6 +48,19 @@ class RoadmapRequest(BaseModel):
 
 class RoadmapResponse(BaseModel):
     roadmap: Dict[str, Any]
+
+class ChatMessage(BaseModel):
+    role: str = Field(..., description="Message role: user, assistant, or system")
+    content: str = Field(..., description="Message content")
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage] = Field(..., min_length=1)
+    model: Optional[str] = None
+    analysis_ids: Optional[List[str]] = None
+
+class ChatResponse(BaseModel):
+    reply: str
+    model: str
 
 @router.post("/upload", response_model=AnalysisResponse)
 async def upload_documents(resume: List[UploadFile] = File(...), job_description: UploadFile = File(...)):
@@ -102,3 +117,49 @@ async def roadmap(request: RoadmapRequest):
         raise HTTPException(status_code=404, detail="Analysis not found")
     roadmap = generate_roadmap(data, request.time_available)
     return RoadmapResponse(roadmap=roadmap)
+
+def _build_chat_context(analysis_ids: Optional[List[str]]) -> Optional[str]:
+    """Build a concise system prompt from cached candidate analyses if requested."""
+    if not analysis_ids:
+        return None
+    parts: List[str] = []
+    jd_included = False
+    for aid in analysis_ids:
+        data = cached_results.get(aid)
+        if not data:
+            continue
+        if not jd_included and data.get("job_description_text"):
+            parts.append(f"Job Description:\n{data['job_description_text'][:2000]}")
+            jd_included = True
+        candidate = data.get("candidate") or aid
+        edu = data.get("education") or []
+        loc = data.get("location") or "N/A"
+        resume_snippet = (data.get("resume_text") or "")[:2000]
+        parts.append(
+            f"Candidate: {candidate}\nLocation: {loc}\nEducation: {edu}\nResume:\n{resume_snippet}"
+        )
+    if not parts:
+        return None
+    return (
+        "You are TalentOps-AI assistant. Answer questions clearly and concisely. "
+        "Use the following uploaded job description and candidate resume context when relevant:\n\n"
+        + "\n\n---\n\n".join(parts)
+    )
+
+@router.post("/chat", response_model=ChatResponse)
+async def chat_endpoint(request: ChatRequest):
+    try:
+        system_prompt = _build_chat_context(request.analysis_ids)
+        msgs = [{"role": m.role, "content": m.content} for m in request.messages]
+        result = await chat_with_openrouter(
+            messages=msgs,
+            model=request.model,
+            system_prompt=system_prompt,
+        )
+        return ChatResponse(**result)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(status_code=e.response.status_code, detail=f"OpenRouter API error: {e.response.text}")
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"OpenRouter request failed: {e}")

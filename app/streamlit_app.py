@@ -87,3 +87,72 @@ if "analyses" in st.session_state:
             st.write(summary)
         except httpx.HTTPError as e:
             st.error(f"Roadmap request failed: {e}")
+
+# ---------------------------------------------------------------------------
+# OpenRouter LLM Chat Box
+# ---------------------------------------------------------------------------
+st.divider()
+st.subheader("💬 Chat with AI (OpenRouter)")
+
+col1, col2, col3 = st.columns([3, 2, 1])
+with col1:
+    chat_model = st.text_input(
+        "OpenRouter Model",
+        value="openrouter/free",
+        help="Use 'openrouter/free' to auto-select an available free model, or enter any OpenRouter slug (e.g. meta-llama/llama-3.1-8b-instruct, openai/gpt-4o-mini)",
+    )
+with col2:
+    include_context = st.checkbox(
+        "Include uploaded resumes & JD",
+        value="analyses" in st.session_state,
+        disabled="analyses" not in st.session_state,
+    )
+with col3:
+    st.write("")
+    if st.button("Clear Chat"):
+        st.session_state.chat_messages = []
+        st.rerun()
+
+if "chat_messages" not in st.session_state:
+    st.session_state.chat_messages = []
+
+for msg in st.session_state.chat_messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+
+if prompt := st.chat_input("Ask a question or discuss the candidates..."):
+    st.session_state.chat_messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    analysis_ids = (
+        [a["analysis_id"] for a in st.session_state.analyses]
+        if include_context and "analyses" in st.session_state
+        else None
+    )
+
+    with st.chat_message("assistant"):
+        with st.spinner("Thinking..."):
+            try:
+                resp = httpx.post(
+                    f"{API_URL}/chat",
+                    json={
+                        "messages": st.session_state.chat_messages,
+                        "model": chat_model,
+                        "analysis_ids": analysis_ids,
+                    },
+                    timeout=60.0,
+                )
+                resp.raise_for_status()
+                reply = resp.json()["reply"]
+                st.markdown(reply)
+                st.session_state.chat_messages.append({"role": "assistant", "content": reply})
+            except httpx.HTTPStatusError as e:
+                detail = e.response.text
+                try:
+                    detail = e.response.json().get("detail", detail)
+                except Exception:
+                    pass
+                st.error(f"Chat failed: {detail}")
+            except httpx.HTTPError as e:
+                st.error(f"Chat request failed: {e}")
