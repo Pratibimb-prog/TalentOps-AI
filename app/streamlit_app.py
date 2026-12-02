@@ -12,7 +12,7 @@ resume_files = st.file_uploader(
 )
 job_file = st.file_uploader("Upload Job Description (PDF, DOCX, TXT)", type=["pdf", "docx", "txt"])
 
-if st.button("Analyze"):
+if st.button("Analyze & Score Candidates"):
     if not resume_files or not job_file:
         st.error("At least one resume and a job description must be uploaded.")
     else:
@@ -23,38 +23,40 @@ if st.button("Analyze"):
             files.append(("resume", (rf.name, rf.read(), rt)))
         files.append(("job_description", (job_file.name, job_file.read(), job_type)))
         try:
-            resp = httpx.post(f"{API_URL}/upload", files=files, timeout=30.0)
-            resp.raise_for_status()
-            data = resp.json()
-            analyses = data["analyses"]
-            st.session_state.analyses = analyses
-            st.success(f"Analysed {len(analyses)} candidate(s)")
-            for a in analyses:
-                with st.expander(f"📄 {a['candidate'] or a['analysis_id']}"):
-                    st.json(a["data"])
-        except httpx.HTTPError as e:
-            st.error(f"Upload failed: {e}")
+            with st.spinner("Analyzing and scoring candidates..."):
+                upload_resp = httpx.post(f"{API_URL}/upload", files=files, timeout=60.0)
+                upload_resp.raise_for_status()
+                analyses = upload_resp.json()["analyses"]
+                st.session_state.analyses = analyses
 
-if "analyses" in st.session_state:
+                ids = [a["analysis_id"] for a in analyses]
+                score_resp = httpx.post(
+                    f"{API_URL}/score-all", json={"analysis_ids": ids}, timeout=60.0
+                )
+                score_resp.raise_for_status()
+                scores = score_resp.json()["scores"]
+                scores.sort(key=lambda s: s["score"], reverse=True)
+                st.session_state.scores = scores
+        except httpx.HTTPError as e:
+            st.error(f"Analysis & scoring failed: {e}")
+
+if "analyses" in st.session_state and "scores" in st.session_state:
     analyses = st.session_state.analyses
+    scores = st.session_state.scores
 
-    if st.button("Score All Candidates"):
-        try:
-            ids = [a["analysis_id"] for a in analyses]
-            resp = httpx.post(f"{API_URL}/score-all", json={"analysis_ids": ids}, timeout=30.0)
-            resp.raise_for_status()
-            scores = resp.json()["scores"]
-            # Sort by score descending
-            scores.sort(key=lambda s: s["score"], reverse=True)
-            st.subheader("🏆 Candidate Rankings")
-            for rank, s in enumerate(scores, 1):
-                label = s.get("candidate") or s["analysis_id"]
-                st.markdown(f"**{rank}. {label}** — Score: **{s['score']}** / 10")
-                with st.expander("Details"):
-                    st.json(s["details"])
-            st.session_state.scores = scores
-        except httpx.HTTPError as e:
-            st.error(f"Score request failed: {e}")
+    st.success(f"Analysed and scored {len(analyses)} candidate(s)")
+
+    st.subheader("🏆 Candidate Rankings")
+    for rank, s in enumerate(scores, 1):
+        label = s.get("candidate") or s["analysis_id"]
+        st.markdown(f"**{rank}. {label}** — Score: **{s['score']}** / 10")
+        with st.expander("Score Details"):
+            st.json(s["details"])
+
+    st.subheader("📄 Extracted Candidate Data")
+    for a in analyses:
+        with st.expander(f"📄 {a['candidate'] or a['analysis_id']}"):
+            st.json(a["data"])
 
 # ---------------------------------------------------------------------------
 # OpenRouter LLM Chat Box
