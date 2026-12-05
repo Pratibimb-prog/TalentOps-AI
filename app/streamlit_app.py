@@ -49,9 +49,29 @@ if "analyses" in st.session_state and "scores" in st.session_state:
     st.subheader("🏆 Candidate Rankings")
     for rank, s in enumerate(scores, 1):
         label = s.get("candidate") or s["analysis_id"]
+        details = s["details"]
         st.markdown(f"**{rank}. {label}** — Score: **{s['score']}** / 10")
+        if details.get("explanation"):
+            st.caption(details["explanation"])
         with st.expander("Score Details"):
-            st.json(s["details"])
+            if details.get("key_strengths"):
+                st.markdown("**Key Strengths**")
+                for item in details["key_strengths"]:
+                    st.markdown(f"- {item}")
+            if details.get("areas_requiring_improvement"):
+                st.markdown("**Areas Requiring Improvement**")
+                for item in details["areas_requiring_improvement"]:
+                    st.markdown(f"- {item}")
+            if details.get("requirement_breakdown"):
+                st.markdown("**Requirement Breakdown**")
+                for req in details["requirement_breakdown"]:
+                    st.markdown(
+                        f"- **{req['requirement']}** (`{req['importance']}`, weight {req['weight']}) — "
+                        f"Evidence: `{req['evidence_level']}` (score {req['evidence_score']}, sim {req['similarity_score']})"
+                    )
+                    for ev in req.get("supporting_evidence", []):
+                        st.caption(f"  [{ev['section']}] \"{ev['text']}\"")
+            st.json(details)
 
     st.subheader("📄 Extracted Candidate Data")
     for a in analyses:

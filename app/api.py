@@ -90,7 +90,10 @@ async def score_analysis(request: ScoreRequest):
     data = cached_results.get(request.analysis_id)
     if not data:
         raise HTTPException(status_code=404, detail="Analysis not found")
-    score, details = calculate_score(data)
+    try:
+        score, details = calculate_score(data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return ScoreResponse(score=score, details=details)
 
 @router.post("/score-all", response_model=ScoreAllResponse)
@@ -101,7 +104,10 @@ async def score_all(request: ScoreAllRequest):
         data = cached_results.get(aid)
         if not data:
             raise HTTPException(status_code=404, detail=f"Analysis {aid} not found")
-        score, details = calculate_score(data)
+        try:
+            score, details = calculate_score(data)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         scores.append(CandidateScore(
             analysis_id=aid,
             candidate=data.get("candidate", ""),
