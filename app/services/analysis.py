@@ -2,10 +2,12 @@ import hashlib
 import io
 import re
 from pathlib import Path
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 from fastapi import UploadFile
 from pypdf import PdfReader
 from docx import Document
+
+from .db import get_analysis_by_id, invalidate_analysis, save_analyses_batch
 
 # Simple in‑memory cache for analysis results
 cached_results: Dict[str, Dict] = {}
@@ -161,8 +163,20 @@ async def get_analysis(resumes: List[UploadFile], job_description: UploadFile) -
         cached_results[analysis_id] = payload
         results.append((analysis_id, payload))
 
+    save_analyses_batch(results)
     return results
+
+def fetch_analysis(analysis_id: str) -> Optional[Dict]:
+    """Fetch an analysis from in-memory cache or fall back to Postgres."""
+    data = cached_results.get(analysis_id)
+    if data is not None:
+        return data
+    data = get_analysis_by_id(analysis_id)
+    if data is not None:
+        cached_results[analysis_id] = data
+    return data
 
 def invalidate_cache(analysis_id: str) -> None:
     """Remove a cached analysis – used when documents change."""
     cached_results.pop(analysis_id, None)
+    invalidate_analysis(analysis_id)

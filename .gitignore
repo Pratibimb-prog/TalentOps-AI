@@ -36,3 +36,5 @@ Thumbs.db
 
 # Generated metadata
 *.metadata.json
+.neon
+node_modules/

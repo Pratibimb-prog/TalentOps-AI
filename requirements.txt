@@ -11,3 +11,4 @@ python-docx
 sentence-transformers
 numpy
 python-dotenv
+psycopg[binary]

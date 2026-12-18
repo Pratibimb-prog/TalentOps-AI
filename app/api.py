@@ -3,10 +3,11 @@ from pydantic import BaseModel, Field
 from typing import Dict, Any, List, Optional
 import httpx
 
-from .services.analysis import get_analysis, invalidate_cache, cached_results
+from .services.analysis import get_analysis, fetch_analysis, invalidate_cache, cached_results
 from .services.scoring import calculate_score
 from .services.roadmap import generate_roadmap
 from .services.chat import chat_with_openrouter
+from .services.db import check_connection, save_evaluation
 
 router = APIRouter()
 
@@ -78,22 +79,31 @@ async def upload_documents(resume: List[UploadFile] = File(...), job_description
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+@router.get("/health/db")
+async def db_health():
+    """Verify live Neon Postgres connectivity."""
+    try:
+        return check_connection()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Database connection failed: {e}")
+
 @router.get("/analysis/{analysis_id}", response_model=SingleAnalysisResponse)
 async def get_analysis_endpoint(analysis_id: str):
-    data = cached_results.get(analysis_id)
+    data = fetch_analysis(analysis_id)
     if not data:
         raise HTTPException(status_code=404, detail="Analysis not found")
     return SingleAnalysisResponse(analysis_id=analysis_id, data=data)
 
 @router.post("/score", response_model=ScoreResponse)
 async def score_analysis(request: ScoreRequest):
-    data = cached_results.get(request.analysis_id)
+    data = fetch_analysis(request.analysis_id)
     if not data:
         raise HTTPException(status_code=404, detail="Analysis not found")
     try:
         score, details = calculate_score(data)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    save_evaluation(request.analysis_id, score, details)
     return ScoreResponse(score=score, details=details)
 
 @router.post("/score-all", response_model=ScoreAllResponse)
@@ -101,13 +111,14 @@ async def score_all(request: ScoreAllRequest):
     """Score every candidate in a single call."""
     scores = []
     for aid in request.analysis_ids:
-        data = cached_results.get(aid)
+        data = fetch_analysis(aid)
         if not data:
             raise HTTPException(status_code=404, detail=f"Analysis {aid} not found")
         try:
             score, details = calculate_score(data)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        save_evaluation(aid, score, details)
         scores.append(CandidateScore(
             analysis_id=aid,
             candidate=data.get("candidate", ""),
@@ -118,7 +129,7 @@ async def score_all(request: ScoreAllRequest):
 
 @router.post("/roadmap", response_model=RoadmapResponse)
 async def roadmap(request: RoadmapRequest):
-    data = cached_results.get(request.analysis_id)
+    data = fetch_analysis(request.analysis_id)
     if not data:
         raise HTTPException(status_code=404, detail="Analysis not found")
     roadmap = generate_roadmap(data, request.time_available)
@@ -131,7 +142,7 @@ def _build_chat_context(analysis_ids: Optional[List[str]]) -> Optional[str]:
     parts: List[str] = []
     jd_included = False
     for aid in analysis_ids:
-        data = cached_results.get(aid)
+        data = fetch_analysis(aid)
         if not data:
             continue
         if not jd_included and data.get("job_description_text"):
