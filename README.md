@@ -1,55 +1,65 @@
 # TalentOps-AI
 
-TalentOps-AI is a resume-analysis and candidate-ranking application with a FastAPI backend and a Streamlit interface. It accepts one or more candidate resumes and a job description, extracts text and candidate details, ranks candidates semantically against the role, and includes an OpenRouter-powered AI chat box to discuss candidates and job requirements.
+TalentOps-AI is a resume-analysis and candidate-ranking application with a FastAPI backend, Neon Postgres persistence, and a Streamlit interface. It accepts one or more candidate resumes and a job description, extracts structured JD requirements and verifiable resume evidence, computes deterministic weighted scores, and includes an OpenRouter-powered AI chat box to discuss candidates and job requirements.
 
 ## Features
 
-- Upload multiple candidate resumes in PDF, DOCX, or TXT format
-- Upload a job description in PDF, DOCX, or TXT format
-- Extract resume keywords, education entries, and location information
-- Compare each resume independently against the job description using semantic embeddings
-- Single-click **Analyze & Score Candidates** workflow in Streamlit that ranks candidates from 0 to 10
-- View matched keywords, missing keywords, and keyword overlap ratio for each candidate
+- Upload multiple candidate resumes and a job description in `PDF`, `DOCX`, or `TXT` format
+- Extract resume keywords, education entries, location information, and section-tagged evidence units
+- Extract structured, deduplicated requirements from the job description with importance levels (`must_have`, `important`, `preferred`)
+- Match each JD requirement against verified resume excerpts using `all-MiniLM-L6-v2` embeddings and multi-signal evidence classification (`strong`, `partial`, `none`)
+- Compute deterministic weighted evidence coverage scores from `0` to `10`
+- Return explainable candidate evaluations with key strengths, areas requiring improvement, requirement-by-requirement breakdowns, and supporting resume excerpts
+- Single-click **Analyze & Score Candidates** workflow in Streamlit
+- Persist uploaded analyses and candidate evaluations in **Neon Postgres** (`analyses` and `evaluations` tables)
 - Chat with an LLM via the **OpenRouter API** directly in the Streamlit UI, with optional context from the uploaded resumes and job description
-- Expose the full workflow (including hour-based roadmap generation) through a FastAPI REST API
+- Expose the full workflow (including hour-based roadmap generation and DB health checks) through a FastAPI REST API
 
 ## Technology
 
 - FastAPI and Uvicorn
 - Streamlit
 - Pydantic
-- PyPDF and python-docx
-- sentence-transformers (`all-MiniLM-L6-v2`)
-- NumPy
-- httpx
-- python-dotenv
+- Neon Postgres & `psycopg` (`psycopg[binary]`)
+- PyPDF and `python-docx`
+- `sentence-transformers` (`all-MiniLM-L6-v2`) and NumPy
+- `httpx` and `python-dotenv`
 - OpenRouter API
-- pytest and pytest-asyncio
+- `pytest` and `pytest-asyncio`
 
 ## Project Structure
 
 ```text
 app/
-  main.py                  # FastAPI application entry point
-  api.py                   # REST API routes and request/response models
-  streamlit_app.py         # Streamlit user interface (upload, ranking, OpenRouter chat)
+  main.py                    # FastAPI entry point & lifespan DB initialization
+  api.py                     # REST API routes and request/response models
+  streamlit_app.py           # Streamlit UI (upload, ranking, OpenRouter chat)
   services/
-    analysis.py            # Document parsing, keyword, education, and location extraction
-    scoring.py             # Semantic similarity and candidate scoring
-    chat.py                # OpenRouter LLM chat integration
-    roadmap.py             # Hour-based roadmap generation (API-only)
+    config.py                # Centralized weights, thresholds, and Pydantic schemas
+    db.py                    # Neon Postgres persistence (pooled & direct connections)
+    analysis.py              # Document parsing, keyword, education, and location extraction
+    requirement_service.py   # Structured JD requirement extraction & caching
+    evidence_service.py      # Verifiable resume evidence extraction & caching
+    matching_service.py      # Semantic retrieval, verification, & evidence classification
+    scoring.py               # Deterministic weighted scoring engine
+    evaluation_service.py    # Explainable CandidateEvaluation builder
+    chat.py                  # OpenRouter LLM chat integration
+    roadmap.py               # Hour-based roadmap generation (API-only)
 tests/
-  test_api.py              # API, scoring, and chat tests
-.env                       # Local environment variables (OPENROUTER_API_KEY)
-requirements.txt           # Python dependencies
-pytest.ini                 # pytest configuration
-run.txt                    # Quick start commands
+  test_api.py                # API, upload, chat, and ranking tests
+  test_scoring_engine.py     # Unit, matching, and reliability tests
+  test_db.py                 # Neon Postgres health and persistence tests
+.env                         # Local environment variables (not committed)
+requirements.txt             # Python dependencies
+pytest.ini                   # pytest configuration
+run.txt                      # Quick start commands
 ```
 
 ## Requirements
 
 - Python 3.9 or newer
 - Internet access on the first scoring run to download the `all-MiniLM-L6-v2` model
+- A Neon Postgres database (`DATABASE_URL` and `DATABASE_URL_UNPOOLED` in `.env`; falls back to in-memory cache if unset)
 - An OpenRouter API key in `.env` for the AI chat feature
 
 ## Installation
@@ -71,13 +81,17 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 ## Configuration
 
-Set your OpenRouter API key in `.env` at the project root:
+Set your environment variables in `.env` at the project root (or run `neon env pull` to populate the Neon Postgres variables):
 
 ```env
 OPENROUTER_API_KEY=your_openrouter_api_key_here
+DATABASE_URL=postgresql://...
+DATABASE_URL_UNPOOLED=postgresql://...
 ```
 
-`.env` is listed in `.gitignore` so your key will not be committed.
+- `DATABASE_URL` (pooled) is used for application runtime queries.
+- `DATABASE_URL_UNPOOLED` (direct) is used for schema initialization (`CREATE TABLE IF NOT EXISTS ...`).
+- `.env` is listed in `.gitignore` so secrets are never committed.
 
 ## Running the Application
 
@@ -95,7 +109,7 @@ streamlit run app/streamlit_app.py
 
 Open the Streamlit interface in the browser window that appears:
 1. Upload one or more resumes and a job description (`PDF`, `DOCX`, or `TXT`).
-2. Click **Analyze & Score Candidates** to view ranked candidate scores, score details, and extracted data.
+2. Click **Analyze & Score Candidates** to view ranked candidate scores, explainable score details, and extracted data.
 3. Use **Chat with AI (OpenRouter)** at the bottom to ask questions (toggle **Include uploaded resumes & JD** to discuss the current candidates). The model defaults to `openrouter/free` and can be changed to any OpenRouter model slug.
 
 The API documentation is available at:
@@ -104,6 +118,14 @@ The API documentation is available at:
 - OpenAPI schema: `http://127.0.0.1:8000/openapi.json`
 
 ## API Usage
+
+### Check database health
+
+```http
+GET /health/db
+```
+
+Verifies live Neon Postgres connectivity and returns the database name and PostgreSQL version.
 
 ### Upload resumes and a job description
 
@@ -179,14 +201,19 @@ Content-Type: application/json
 
 ## How Scoring Works
 
-Each resume and the job description are encoded with `all-MiniLM-L6-v2`. Their cosine similarity is clamped to a 0-to-1 range and multiplied by 10. The result is supplemented by keyword counts, matched keywords, missing keywords, and keyword overlap ratio.
+1. **Requirement Extraction** ([requirement_service.py](file:///c:/Users/HP/Desktop/TalentOps-AI/app/services/requirement_service.py)): Extracts deduplicated JD requirements categorized by importance (`must_have`: weight `3.0`, `important`: weight `2.0`, `preferred`: weight `1.0`).
+2. **Evidence Extraction** ([evidence_service.py](file:///c:/Users/HP/Desktop/TalentOps-AI/app/services/evidence_service.py)): Splits each resume into verbatim, section-tagged evidence units.
+3. **Matching & Verification** ([matching_service.py](file:///c:/Users/HP/Desktop/TalentOps-AI/app/services/matching_service.py)): Uses `all-MiniLM-L6-v2` embeddings to retrieve top matching evidence units, programmatically verifies that supporting excerpts exist verbatim in the resume, and classifies each requirement as `strong` (`1.0`), `partial` (`0.5`), or `none` (`0.0`).
+4. **Deterministic Scoring** ([scoring.py](file:///c:/Users/HP/Desktop/TalentOps-AI/app/services/scoring.py)): Computes weighted evidence coverage on a `0–10` scale:
+   `Final Score = 10 × Sum(weight × evidence_score) / Sum(all requirement weights)`
+5. **Explainable Evaluation** ([evaluation_service.py](file:///c:/Users/HP/Desktop/TalentOps-AI/app/services/evaluation_service.py)): Returns matched/partial/missing requirements, supporting excerpts, key strengths, areas requiring improvement, and supplementary keyword overlap stats.
 
-Analysis results are stored in an in-memory cache. Uploading a new set of documents clears the cache. Restarting the API also clears all analysis IDs.
+Analyses and evaluations are cached in memory and persisted in Neon Postgres (`analyses` and `evaluations` tables) so they survive server restarts.
 
 ## Testing
 
-Run the test suite from the project root:
+Run the full test suite from the project root:
 
 ```powershell
-.\venv\Scripts\pytest -v
+.\venv\Scripts\pytest tests -v
 ```
