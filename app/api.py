@@ -1,6 +1,7 @@
+import re
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from pydantic import BaseModel, Field
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import httpx
 
 from .services.analysis import get_analysis, fetch_analysis, invalidate_cache, cached_results
@@ -8,6 +9,7 @@ from .services.scoring import calculate_score
 from .services.roadmap import generate_roadmap
 from .services.chat import chat_with_openrouter
 from .services.db import check_connection, save_evaluation
+from .services.evidence_service import extract_numbered_lines
 
 router = APIRouter()
 
@@ -62,6 +64,7 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     model: str
+    citations: List[Dict[str, Any]] = Field(default_factory=list)
 
 @router.post("/upload", response_model=AnalysisResponse)
 async def upload_documents(resume: List[UploadFile] = File(...), job_description: UploadFile = File(...)):
@@ -135,45 +138,160 @@ async def roadmap(request: RoadmapRequest):
     roadmap = generate_roadmap(data, request.time_available)
     return RoadmapResponse(roadmap=roadmap)
 
-def _build_chat_context(analysis_ids: Optional[List[str]]) -> Optional[str]:
-    """Build a concise system prompt from cached candidate analyses if requested."""
+def _format_numbered_block(records: List[Dict[str, object]], include_section: bool, max_chars: int = 4000) -> str:
+    """Format line-numbered records for grounded LLM prompts."""
+    lines: List[str] = []
+    total = 0
+    for rec in records:
+        if include_section:
+            formatted = f"[{rec['section']} | L{rec['line']}] {rec['text']}"
+        else:
+            formatted = f"[L{rec['line']}] {rec['text']}"
+        if total + len(formatted) + 1 > max_chars:
+            break
+        lines.append(formatted)
+        total += len(formatted) + 1
+    return "\n".join(lines)
+
+
+def _build_chat_context(
+    analysis_ids: Optional[List[str]],
+) -> Tuple[Optional[str], Dict[str, Dict[int, Dict[str, object]]]]:
+    """Build a line-numbered, evidence-enforcing system prompt and line lookup index."""
     if not analysis_ids:
-        return None
+        return None, {}
     parts: List[str] = []
+    line_index: Dict[str, Dict[int, Dict[str, object]]] = {}
     jd_included = False
+
     for aid in analysis_ids:
         data = fetch_analysis(aid)
         if not data:
             continue
         if not jd_included and data.get("job_description_text"):
-            parts.append(f"Job Description:\n{data['job_description_text'][:2000]}")
-            jd_included = True
+            jd_records = extract_numbered_lines(data["job_description_text"])
+            jd_block = _format_numbered_block(jd_records, include_section=False)
+            if jd_block:
+                parts.append(f"Job Description:\n{jd_block}")
+                jd_included = True
+
         candidate = data.get("candidate") or aid
         edu = data.get("education") or []
         loc = data.get("location") or "N/A"
-        resume_snippet = (data.get("resume_text") or "")[:2000]
+        resume_records = extract_numbered_lines(data.get("resume_text") or "")
+        line_index[candidate] = {int(rec["line"]): rec for rec in resume_records}
+        resume_block = _format_numbered_block(resume_records, include_section=True)
         parts.append(
-            f"Candidate: {candidate}\nLocation: {loc}\nEducation: {edu}\nResume:\n{resume_snippet}"
+            f"Candidate: {candidate}\nLocation: {loc}\nEducation: {edu}\n"
+            f"Resume (numbered lines with section):\n{resume_block}"
         )
+
     if not parts:
-        return None
-    return (
-        "You are TalentOps-AI assistant. Answer questions clearly and concisely. "
-        "Use the following uploaded job description and candidate resume context when relevant:\n\n"
+        return None, {}
+
+    system_prompt = (
+        "You are TalentOps-AI assistant. Answer questions clearly and concisely.\n"
+        "STRICT EVIDENCE & CITATION RULES:\n"
+        "1. Every statement or claim you make using a candidate's resume MUST be backed by verbatim evidence from that resume.\n"
+        "2. For every claim, explicitly state WHERE it comes from (candidate filename and section) and WHICH line number(s) (L<number>) you are referring to, along with a short verbatim quote, e.g. `[alice.txt | projects | L8]: \"Built FastAPI microservices\"`.\n"
+        "3. Do NOT invent, infer, or assume skills or experience that are not explicitly present in the numbered resume lines.\n"
+        "4. If evidence for a skill or requirement is missing from a resume, state \"Evidence not found in the resume\" rather than claiming the candidate lacks the skill.\n\n"
         + "\n\n---\n\n".join(parts)
     )
+    return system_prompt, line_index
+
+
+_LINE_REF_RE = re.compile(r"(?i)\b(?:line\s+|L)(\d+)\b")
+
+
+def _extract_and_verify_citations(
+    reply: str,
+    line_index: Dict[str, Dict[int, Dict[str, object]]],
+) -> List[Dict[str, Any]]:
+    """Extract line references (e.g. L3, Line 3) from an LLM reply and verify against resume lines."""
+    if not reply or not line_index:
+        return []
+
+    citations: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, int]] = set()
+    candidate_names = list(line_index.keys())
+
+    for match in _LINE_REF_RE.finditer(reply):
+        line_num = int(match.group(1))
+        # Look in a window before the match to see which candidate was named
+        window_start = max(0, match.start() - 120)
+        window = reply[window_start:match.end() + 40].lower()
+
+        matched_candidates = [name for name in candidate_names if name.lower() in window]
+        if not matched_candidates and len(candidate_names) == 1:
+            matched_candidates = candidate_names
+
+        if matched_candidates:
+            for cand in matched_candidates:
+                if (cand, line_num) in seen:
+                    continue
+                seen.add((cand, line_num))
+                rec = line_index.get(cand, {}).get(line_num)
+                if rec:
+                    citations.append({
+                        "candidate": cand,
+                        "section": rec["section"],
+                        "line": line_num,
+                        "text": rec["text"],
+                        "verified": True,
+                    })
+                else:
+                    citations.append({
+                        "candidate": cand,
+                        "section": None,
+                        "line": line_num,
+                        "text": None,
+                        "verified": False,
+                    })
+        else:
+            # No specific candidate matched near the reference; check all candidates
+            found_any = False
+            for cand in candidate_names:
+                rec = line_index.get(cand, {}).get(line_num)
+                if rec and (cand, line_num) not in seen:
+                    seen.add((cand, line_num))
+                    citations.append({
+                        "candidate": cand,
+                        "section": rec["section"],
+                        "line": line_num,
+                        "text": rec["text"],
+                        "verified": True,
+                    })
+                    found_any = True
+            if not found_any and ("unknown", line_num) not in seen:
+                seen.add(("unknown", line_num))
+                citations.append({
+                    "candidate": None,
+                    "section": None,
+                    "line": line_num,
+                    "text": None,
+                    "verified": False,
+                })
+
+    return citations
+
 
 @router.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest):
     try:
-        system_prompt = _build_chat_context(request.analysis_ids)
+        system_prompt, line_index = _build_chat_context(request.analysis_ids)
         msgs = [{"role": m.role, "content": m.content} for m in request.messages]
         result = await chat_with_openrouter(
             messages=msgs,
             model=request.model,
             system_prompt=system_prompt,
         )
-        return ChatResponse(**result)
+        citations = _extract_and_verify_citations(result.get("reply", ""), line_index)
+        return ChatResponse(
+            reply=result["reply"],
+            model=result["model"],
+            citations=citations,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except httpx.HTTPStatusError as e:

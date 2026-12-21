@@ -46,6 +46,7 @@ async def chat_with_openrouter(
     payload = {
         "model": chosen_model,
         "messages": payload_messages,
+        "temperature": 0,
     }
 
     async with httpx.AsyncClient(timeout=60.0) as client:

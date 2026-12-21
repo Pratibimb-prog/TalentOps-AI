@@ -96,3 +96,24 @@ def extract_evidence(resume_text: str) -> List[EvidenceUnit]:
 def clear_evidence_cache() -> None:
     """Clear the resume evidence extraction cache."""
     _evidence_cache.clear()
+
+
+def extract_numbered_lines(text: str) -> List[Dict[str, object]]:
+    """Return 1-based line records with detected section for grounded LLM citations."""
+    if not text or not text.strip():
+        return []
+    records: List[Dict[str, object]] = []
+    current_section = "other"
+    for line_num, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        detected = _detect_section(stripped)
+        if detected is not None:
+            current_section = detected
+        records.append({
+            "line": line_num,
+            "section": current_section,
+            "text": stripped,
+        })
+    return records

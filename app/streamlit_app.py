@@ -109,6 +109,14 @@ if "chat_messages" not in st.session_state:
 for msg in st.session_state.chat_messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg.get("citations"):
+            with st.expander("Verified Evidence Citations"):
+                for c in msg["citations"]:
+                    status = "✓" if c.get("verified") else "⚠ unverified"
+                    if c.get("verified"):
+                        st.caption(f"{status} `{c['candidate']} | {c['section']} | L{c['line']}`: \"{c['text']}\"")
+                    else:
+                        st.caption(f"{status} `{c.get('candidate') or 'unknown'} | L{c['line']}`")
 
 if prompt := st.chat_input("Ask a question or discuss the candidates..."):
     st.session_state.chat_messages.append({"role": "user", "content": prompt})
@@ -121,22 +129,39 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
         else None
     )
 
+    api_messages = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.chat_messages
+    ]
+
     with st.chat_message("assistant"):
         with st.spinner("Thinking..."):
             try:
                 resp = httpx.post(
                     f"{API_URL}/chat",
                     json={
-                        "messages": st.session_state.chat_messages,
+                        "messages": api_messages,
                         "model": chat_model,
                         "analysis_ids": analysis_ids,
                     },
                     timeout=60.0,
                 )
                 resp.raise_for_status()
-                reply = resp.json()["reply"]
+                body = resp.json()
+                reply = body["reply"]
+                citations = body.get("citations", [])
                 st.markdown(reply)
-                st.session_state.chat_messages.append({"role": "assistant", "content": reply})
+                if citations:
+                    with st.expander("Verified Evidence Citations"):
+                        for c in citations:
+                            status = "✓" if c.get("verified") else "⚠ unverified"
+                            if c.get("verified"):
+                                st.caption(f"{status} `{c['candidate']} | {c['section']} | L{c['line']}`: \"{c['text']}\"")
+                            else:
+                                st.caption(f"{status} `{c.get('candidate') or 'unknown'} | L{c['line']}`")
+                st.session_state.chat_messages.append(
+                    {"role": "assistant", "content": reply, "citations": citations}
+                )
             except httpx.HTTPStatusError as e:
                 detail = e.response.text
                 try:

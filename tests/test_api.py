@@ -247,3 +247,50 @@ async def test_chat_with_mocked_openrouter(client: httpx.AsyncClient, monkeypatc
     assert body["model"] == "openai/gpt-4o-mini"
     assert captured["system_prompt"] is not None
     assert "alice.txt" in captured["system_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_chat_grounding_numbered_lines_and_citation_verification(client: httpx.AsyncClient, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+    captured = {}
+
+    async def fake_chat(messages, model=None, system_prompt=None):
+        captured["system_prompt"] = system_prompt
+        return {
+            "reply": (
+                'Alice demonstrates FastAPI in [alice.txt | projects | L4]: "Built FastAPI microservices". '
+                "Also checking nonexistent L99."
+            ),
+            "model": model or "default-model",
+        }
+
+    monkeypatch.setattr("app.api.chat_with_openrouter", fake_chat)
+
+    resume_text = "Skills:\nPython, Docker\nProjects:\nBuilt FastAPI microservices"
+    r1 = _make_file(resume_text, filename="alice.txt")
+    jd = _make_file("Looking for FastAPI developer", filename="jd.txt")
+    upload = await client.post("/upload", files=_upload_files(r1, jd))
+    aid = upload.json()["analyses"][0]["analysis_id"]
+
+    resp = await client.post(
+        "/chat",
+        json={
+            "messages": [{"role": "user", "content": "Does Alice know FastAPI?"}],
+            "analysis_ids": [aid],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # System prompt must include line-numbered section tags and strict citation rules
+    assert "[skills | L2] Python, Docker" in captured["system_prompt"]
+    assert "[projects | L4] Built FastAPI microservices" in captured["system_prompt"]
+    assert "STRICT EVIDENCE & CITATION RULES" in captured["system_prompt"]
+
+    # Citations should verify L4 and flag L99 as unverified
+    citations = {c["line"]: c for c in body["citations"]}
+    assert citations[4]["verified"] is True
+    assert citations[4]["candidate"] == "alice.txt"
+    assert citations[4]["section"] == "projects"
+    assert citations[4]["text"] == "Built FastAPI microservices"
+    assert citations[99]["verified"] is False
