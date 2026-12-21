@@ -12,7 +12,7 @@ TalentOps-AI is a resume-analysis and candidate-ranking application with a FastA
 - Return explainable candidate evaluations with key strengths, areas requiring improvement, requirement-by-requirement breakdowns, and supporting resume excerpts
 - Single-click **Analyze & Score Candidates** workflow in Streamlit
 - Persist uploaded analyses and candidate evaluations in **Neon Postgres** (`analyses` and `evaluations` tables)
-- Chat with an LLM via the **OpenRouter API** directly in the Streamlit UI, with optional context from the uploaded resumes and job description
+- Chat with an LLM via the **OpenRouter API** directly in the Streamlit UI, with line-numbered, section-tagged resume citations and programmatic citation verification (`Verified Evidence Citations`)
 - Expose the full workflow (including hour-based roadmap generation and DB health checks) through a FastAPI REST API
 
 ## Technology
@@ -186,7 +186,7 @@ Content-Type: application/json
 }
 ```
 
-`model` (defaults to `openrouter/free`) and `analysis_ids` (optional candidate/JD context) are both optional.
+`model` (defaults to `openrouter/free`) and `analysis_ids` (optional candidate/JD context) are both optional. When `analysis_ids` are provided, resume lines are passed with section tags and 1-based line numbers (`[<section> | L<line>]`), the LLM is instructed (`temperature=0`) to cite the candidate file, section, line number, and verbatim quote for every claim, and the response includes a `citations` list with programmatic verification (`verified: true/false`).
 
 ### Generate a roadmap (API-only)
 
