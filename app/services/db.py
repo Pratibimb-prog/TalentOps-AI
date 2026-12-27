@@ -32,7 +32,33 @@ CREATE TABLE IF NOT EXISTS evaluations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS job_profiles (
+    job_id TEXT PRIMARY KEY,
+    content_hash TEXT NOT NULL,
+    extraction_version TEXT NOT NULL DEFAULT '1.0',
+    profile JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS candidate_profiles (
+    candidate_id TEXT PRIMARY KEY,
+    candidate_name TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL,
+    extraction_version TEXT NOT NULL DEFAULT '1.0',
+    profile JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_candidate_profiles_hash_ver
+    ON candidate_profiles (content_hash, extraction_version);
 """
+
+# In-memory fallback stores when DATABASE_URL is not configured
+_job_profiles_mem: Dict[str, Dict[str, Any]] = {}
+_candidate_profiles_mem: Dict[str, Dict[str, Any]] = {}
 
 
 def get_database_url(direct: bool = False) -> Optional[str]:
@@ -175,3 +201,127 @@ def get_evaluation(analysis_id: str) -> Optional[Tuple[float, Dict[str, Any]]]:
     if isinstance(details, str):
         details = json.loads(details)
     return float(score), details
+
+
+def save_job_profile(profile: Dict[str, Any]) -> None:
+    """Persist a structured JobProfile in PostgreSQL (or in-memory fallback)."""
+    job_id = profile["job_id"]
+    if not is_db_configured():
+        _job_profiles_mem[job_id] = profile
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO job_profiles (job_id, content_hash, extraction_version, profile, updated_at)
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (job_id) DO UPDATE SET
+                    content_hash = EXCLUDED.content_hash,
+                    extraction_version = EXCLUDED.extraction_version,
+                    profile = EXCLUDED.profile,
+                    updated_at = NOW();
+                """,
+                (
+                    job_id,
+                    profile.get("content_hash", ""),
+                    profile.get("extraction_version", "1.0"),
+                    Jsonb(profile),
+                ),
+            )
+        conn.commit()
+
+
+def get_job_profile(job_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted JobProfile by job_id."""
+    if not is_db_configured():
+        return _job_profiles_mem.get(job_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT profile FROM job_profiles WHERE job_id = %s;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    prof = row[0]
+    return json.loads(prof) if isinstance(prof, str) else prof
+
+
+def save_candidate_profile(profile: Dict[str, Any]) -> None:
+    """Persist a structured CandidateProfile in PostgreSQL (or in-memory fallback)."""
+    candidate_id = profile["candidate_id"]
+    if not is_db_configured():
+        _candidate_profiles_mem[candidate_id] = profile
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO candidate_profiles (
+                    candidate_id, candidate_name, content_hash, extraction_version, profile, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (candidate_id) DO UPDATE SET
+                    candidate_name = EXCLUDED.candidate_name,
+                    content_hash = EXCLUDED.content_hash,
+                    extraction_version = EXCLUDED.extraction_version,
+                    profile = EXCLUDED.profile,
+                    updated_at = NOW();
+                """,
+                (
+                    candidate_id,
+                    profile.get("candidate_name", ""),
+                    profile.get("content_hash", ""),
+                    profile.get("extraction_version", "1.0"),
+                    Jsonb(profile),
+                ),
+            )
+        conn.commit()
+
+
+def get_candidate_profile(candidate_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted CandidateProfile by candidate_id."""
+    if not is_db_configured():
+        return _candidate_profiles_mem.get(candidate_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT profile FROM candidate_profiles WHERE candidate_id = %s;",
+                (candidate_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    prof = row[0]
+    return json.loads(prof) if isinstance(prof, str) else prof
+
+
+def get_candidate_profile_by_hash(
+    content_hash: str, extraction_version: str
+) -> Optional[Dict[str, Any]]:
+    """Retrieve a CandidateProfile matching (content_hash, extraction_version) to avoid re-parsing."""
+    if not is_db_configured():
+        for prof in _candidate_profiles_mem.values():
+            if (
+                prof.get("content_hash") == content_hash
+                and prof.get("extraction_version") == extraction_version
+            ):
+                return prof
+        return None
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT profile FROM candidate_profiles
+                WHERE content_hash = %s AND extraction_version = %s
+                ORDER BY updated_at DESC
+                LIMIT 1;
+                """,
+                (content_hash, extraction_version),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    prof = row[0]
+    return json.loads(prof) if isinstance(prof, str) else prof

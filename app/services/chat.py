@@ -7,8 +7,8 @@ from typing import Dict, List, Optional
 import httpx
 from dotenv import load_dotenv
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL = "openrouter/free"
+OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/completions")
+DEFAULT_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 
 
 def get_openrouter_api_key() -> str:
@@ -20,6 +20,11 @@ def get_openrouter_api_key() -> str:
             "OPENROUTER_API_KEY is not configured. Please set a valid key in .env."
         )
     return api_key
+
+
+def get_default_model() -> str:
+    load_dotenv(override=False)
+    return os.getenv("OPENROUTER_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
 
 
 async def chat_with_openrouter(

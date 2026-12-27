@@ -10,6 +10,7 @@ from .services.roadmap import generate_roadmap
 from .services.chat import chat_with_openrouter
 from .services.db import check_connection, save_evaluation
 from .services.evidence_service import extract_numbered_lines
+from .agents.orchestrator import run_phase1_workflow
 
 router = APIRouter()
 
@@ -298,3 +299,51 @@ async def chat_endpoint(request: ChatRequest):
         raise HTTPException(status_code=e.response.status_code, detail=f"OpenRouter API error: {e.response.text}")
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=f"OpenRouter request failed: {e}")
+
+
+class AgentPhase1Response(BaseModel):
+    job_id: str = ""
+    job_profile: Dict[str, Any] = Field(default_factory=dict)
+    candidate_ids: List[str] = Field(default_factory=list)
+    candidate_profiles: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    errors: List[Dict[str, str]] = Field(default_factory=list)
+    execution_status: str
+
+
+@router.post("/agents/analyze", response_model=AgentPhase1Response)
+async def agents_analyze_phase1(
+    resume: List[UploadFile] = File(...),
+    job_description: UploadFile = File(...),
+    use_llm: bool = False,
+):
+    """Run Phase 1 LangGraph workflow (Job Analysis Agent -> Resume Analysis Agent)."""
+    jd_bytes = await job_description.read()
+    jd_input = {
+        "filename": job_description.filename or "job_description.txt",
+        "content": jd_bytes,
+    }
+    resume_inputs = []
+    for rf in resume:
+        resume_inputs.append({
+            "filename": rf.filename or "resume.txt",
+            "content": await rf.read(),
+        })
+
+    result = await run_phase1_workflow(
+        jd_document=jd_input,
+        resume_documents=resume_inputs,
+        use_llm=use_llm,
+    )
+    if result.get("execution_status") == "failed_jd_extraction":
+        raise HTTPException(
+            status_code=400,
+            detail=result.get("errors", [{"error": "JD extraction failed"}]),
+        )
+    return AgentPhase1Response(
+        job_id=result.get("job_id", ""),
+        job_profile=result.get("job_profile", {}),
+        candidate_ids=result.get("candidate_ids", []),
+        candidate_profiles=result.get("candidate_profiles", {}),
+        errors=result.get("errors", []),
+        execution_status=result.get("execution_status", "unknown"),
+    )

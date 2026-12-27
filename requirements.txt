@@ -12,3 +12,4 @@ sentence-transformers
 numpy
 python-dotenv
 psycopg[binary]
+langgraph
