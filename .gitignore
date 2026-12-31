@@ -38,3 +38,4 @@ Thumbs.db
 *.metadata.json
 .neon
 node_modules/
+models/

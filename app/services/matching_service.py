@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -35,12 +37,22 @@ _STOP_WORDS = {
 }
 
 
+_DEFAULT_MODEL_CACHE_DIR = Path(__file__).resolve().parents[2] / "models"
+
+
+def _get_model_cache_dir() -> Path:
+    cache_dir = Path(os.getenv("SENTENCE_TRANSFORMER_CACHE_DIR", str(_DEFAULT_MODEL_CACHE_DIR)))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
 def _get_model(model_name: str):
     if model_name not in _models:
         from sentence_transformers import SentenceTransformer
 
-        logger.info("Loading embedding model (%s)...", model_name)
-        _models[model_name] = SentenceTransformer(model_name)
+        cache_dir = _get_model_cache_dir()
+        logger.info("Loading embedding model (%s) into %s...", model_name, cache_dir)
+        _models[model_name] = SentenceTransformer(model_name, cache_folder=str(cache_dir))
     return _models[model_name]
 
 
