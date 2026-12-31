@@ -7,10 +7,17 @@ import httpx
 from .services.analysis import get_analysis, fetch_analysis, invalidate_cache, cached_results
 from .services.scoring import calculate_score
 from .services.roadmap import generate_roadmap
-from .services.chat import chat_with_openrouter
+from .services.chat import chat_with_openrouter, chat_with_openrouter_tools
 from .services.db import check_connection, save_evaluation
 from .services.evidence_service import extract_numbered_lines
-from .agents.orchestrator import run_phase1_workflow, run_phase2_workflow
+from .agents.orchestrator import run_phase1_workflow, run_phase2_workflow, run_phase3_workflow
+from .tools.evaluation_tools import get_skill_gaps
+from .tools.recommendation_tools import (
+    compare_candidates,
+    get_all_evaluations,
+    load_recommendation,
+    rank_candidates,
+)
 
 router = APIRouter()
 
@@ -61,11 +68,13 @@ class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(..., min_length=1)
     model: Optional[str] = None
     analysis_ids: Optional[List[str]] = None
+    job_id: Optional[str] = None
 
 class ChatResponse(BaseModel):
     reply: str
     model: str
     citations: List[Dict[str, Any]] = Field(default_factory=list)
+    tool_calls: List[Dict[str, Any]] = Field(default_factory=list)
 
 @router.post("/upload", response_model=AnalysisResponse)
 async def upload_documents(resume: List[UploadFile] = File(...), job_description: UploadFile = File(...)):
@@ -277,21 +286,143 @@ def _extract_and_verify_citations(
     return citations
 
 
+_CHAT_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_all_evaluations",
+            "description": "Retrieve all candidate evaluations, deterministic scores, and verification statuses for the current job.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rank_candidates",
+            "description": "Rank verified candidates by deterministic evaluation score and list any candidates flagged for review.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_candidates",
+            "description": "Compare verified candidates side-by-side on scores and matched requirements.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_skill_gaps",
+            "description": "Get matched, partially matched, and missing-evidence requirements for a candidate by name or ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {"candidate": {"type": "string", "description": "Candidate filename or ID"}},
+                "required": ["candidate"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_interview_questions",
+            "description": "Retrieve tailored interview questions for a candidate based on their skill gaps and strengths.",
+            "parameters": {
+                "type": "object",
+                "properties": {"candidate": {"type": "string", "description": "Candidate filename or ID"}},
+                "required": ["candidate"],
+            },
+        },
+    },
+]
+
+
+def _execute_chat_tool(tool_name: str, args: Dict[str, Any], job_id: str) -> Any:
+    """Execute a recruitment tool requested by the OpenRouter LLM."""
+    evals = get_all_evaluations(job_id)
+    if tool_name == "get_all_evaluations":
+        return [
+            {
+                "candidate_id": e.candidate_id,
+                "candidate_name": e.candidate_name,
+                "score": e.score,
+                "verification_status": e.verification_status.value,
+                "matched": e.matched_requirements,
+                "partial": e.partially_matched_requirements,
+                "missing": e.missing_requirements,
+            }
+            for e in evals
+        ]
+    if tool_name == "rank_candidates":
+        ranked, flagged = rank_candidates(evals)
+        return {
+            "ranked_candidates": [r.model_dump(mode="json") for r in ranked],
+            "flagged_candidates": flagged,
+        }
+    if tool_name == "compare_candidates":
+        ranked, _ = rank_candidates(evals)
+        by_id = {e.candidate_id: e for e in evals}
+        return compare_candidates(ranked, by_id).model_dump(mode="json")
+    if tool_name == "get_skill_gaps":
+        target = (args.get("candidate") or "").lower()
+        for e in evals:
+            if target in e.candidate_name.lower() or target in e.candidate_id.lower():
+                return {"candidate": e.candidate_name, **get_skill_gaps(e.details)}
+        return {"error": f"Candidate '{args.get('candidate')}' not found."}
+    if tool_name == "generate_interview_questions":
+        rec = load_recommendation(job_id)
+        target = (args.get("candidate") or "").lower()
+        if rec:
+            for qset in rec.interview_questions.values():
+                if target in qset.candidate_name.lower() or target in qset.candidate_id.lower():
+                    return qset.model_dump(mode="json")
+        return {"error": f"Interview questions for '{args.get('candidate')}' not found."}
+    return {"error": f"Unknown tool: {tool_name}"}
+
+
 @router.post("/chat", response_model=ChatResponse)
 async def chat_endpoint(request: ChatRequest):
     try:
         system_prompt, line_index = _build_chat_context(request.analysis_ids)
+        if request.job_id:
+            rec = load_recommendation(request.job_id)
+            if rec:
+                rec_summary = (
+                    f"\n\nPersisted Recruitment Recommendation (job_id={request.job_id}):\n"
+                    f"Summary: {rec.recommendation_summary}\n"
+                    f"Ranked: {[r.model_dump(mode='json') for r in rec.ranked_candidates]}\n"
+                    f"Flagged: {rec.flagged_candidates}\n"
+                    "Use the provided tools when the recruiter asks for rankings, comparisons, skill gaps, or interview questions. "
+                    "Never make autonomous hire/reject decisions."
+                )
+                system_prompt = (system_prompt or "") + rec_summary
+
         msgs = [{"role": m.role, "content": m.content} for m in request.messages]
-        result = await chat_with_openrouter(
-            messages=msgs,
-            model=request.model,
-            system_prompt=system_prompt,
-        )
+        tool_calls_trace: List[Dict[str, Any]] = []
+
+        if request.job_id:
+            result = await chat_with_openrouter_tools(
+                messages=msgs,
+                tools=_CHAT_TOOL_DEFINITIONS,
+                tool_executor=lambda name, args: _execute_chat_tool(name, args, request.job_id),
+                model=request.model,
+                system_prompt=system_prompt,
+            )
+            tool_calls_trace = result.get("tool_calls", [])
+        else:
+            result = await chat_with_openrouter(
+                messages=msgs,
+                model=request.model,
+                system_prompt=system_prompt,
+            )
+
         citations = _extract_and_verify_citations(result.get("reply", ""), line_index)
         return ChatResponse(
             reply=result["reply"],
             model=result["model"],
             citations=citations,
+            tool_calls=tool_calls_trace,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -398,3 +529,67 @@ async def agents_evaluate_phase2(
         errors=result.get("errors", []),
         execution_status=result.get("execution_status", "unknown"),
     )
+
+
+class AgentPhase3Response(BaseModel):
+    job_id: str = ""
+    job_profile: Dict[str, Any] = Field(default_factory=dict)
+    candidate_ids: List[str] = Field(default_factory=list)
+    candidate_profiles: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    evaluations: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    verification_results: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    verified_candidate_ids: List[str] = Field(default_factory=list)
+    rankings: List[Dict[str, Any]] = Field(default_factory=list)
+    recommendations: Dict[str, Any] = Field(default_factory=dict)
+    errors: List[Dict[str, str]] = Field(default_factory=list)
+    execution_status: str
+
+
+@router.post("/agents/recommend", response_model=AgentPhase3Response)
+async def agents_recommend_phase3(
+    resume: List[UploadFile] = File(...),
+    job_description: UploadFile = File(...),
+    use_llm: bool = False,
+):
+    """Run full Phase 3 LangGraph workflow (Job -> Resume -> Evaluation -> Verification -> Recommendation)."""
+    jd_bytes = await job_description.read()
+    jd_input = {
+        "filename": job_description.filename or "job_description.txt",
+        "content": jd_bytes,
+    }
+    resume_inputs = [
+        {"filename": rf.filename or "resume.txt", "content": await rf.read()}
+        for rf in resume
+    ]
+    result = await run_phase3_workflow(
+        jd_document=jd_input,
+        resume_documents=resume_inputs,
+        use_llm=use_llm,
+    )
+    if result.get("execution_status") == "failed_jd_extraction":
+        raise HTTPException(
+            status_code=400,
+            detail=result.get("errors", [{"error": "JD extraction failed"}]),
+        )
+    return AgentPhase3Response(
+        job_id=result.get("job_id", ""),
+        job_profile=result.get("job_profile", {}),
+        candidate_ids=result.get("candidate_ids", []),
+        candidate_profiles=result.get("candidate_profiles", {}),
+        evaluations=result.get("evaluations", {}),
+        verification_results=result.get("verification_results", {}),
+        verified_candidate_ids=result.get("verified_candidate_ids", []),
+        rankings=result.get("rankings", []),
+        recommendations=result.get("recommendations", {}),
+        errors=result.get("errors", []),
+        execution_status=result.get("execution_status", "unknown"),
+    )
+
+
+@router.get("/agents/recommendations/{job_id}")
+async def get_recommendations_endpoint(job_id: str):
+    """Retrieve persisted RecruitmentRecommendation for a job_id."""
+    rec = load_recommendation(job_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Recommendations not found")
+    return rec.model_dump(mode="json")

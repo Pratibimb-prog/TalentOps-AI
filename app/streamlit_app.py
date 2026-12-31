@@ -17,13 +17,14 @@ if st.button("Analyze & Score Candidates"):
         st.error("At least one resume and a job description must be uploaded.")
     else:
         job_type = job_file.type or "application/octet-stream"
-        files = []
-        for rf in resume_files:
-            rt = rf.type or "application/octet-stream"
-            files.append(("resume", (rf.name, rf.read(), rt)))
-        files.append(("job_description", (job_file.name, job_file.read(), job_type)))
+        jd_bytes = job_file.getvalue()
+        files = [
+            ("resume", (rf.name, rf.getvalue(), rf.type or "application/octet-stream"))
+            for rf in resume_files
+        ]
+        files.append(("job_description", (job_file.name, jd_bytes, job_type)))
         try:
-            with st.spinner("Analyzing and scoring candidates..."):
+            with st.spinner("Analyzing, verifying, and scoring candidates..."):
                 upload_resp = httpx.post(f"{API_URL}/upload", files=files, timeout=60.0)
                 upload_resp.raise_for_status()
                 analyses = upload_resp.json()["analyses"]
@@ -37,6 +38,13 @@ if st.button("Analyze & Score Candidates"):
                 scores = score_resp.json()["scores"]
                 scores.sort(key=lambda s: s["score"], reverse=True)
                 st.session_state.scores = scores
+
+                agent_resp = httpx.post(f"{API_URL}/agents/recommend", files=files, timeout=120.0)
+                agent_resp.raise_for_status()
+                agent_data = agent_resp.json()
+                st.session_state.job_id = agent_data.get("job_id")
+                st.session_state.recommendations = agent_data.get("recommendations", {})
+                st.session_state.verification_results = agent_data.get("verification_results", {})
         except httpx.HTTPError as e:
             st.error(f"Analysis & scoring failed: {e}")
 
@@ -78,6 +86,36 @@ if "analyses" in st.session_state and "scores" in st.session_state:
         with st.expander(f"📄 {a['candidate'] or a['analysis_id']}"):
             st.json(a["data"])
 
+    rec = st.session_state.get("recommendations") or {}
+    if rec:
+        st.subheader("📋 Advisory Recommendation (Human Review Required)")
+        if rec.get("recommendation_summary"):
+            st.info(rec["recommendation_summary"])
+
+        flagged = rec.get("flagged_candidates") or []
+        if flagged:
+            with st.expander(f"⚠️ Flagged for Recruiter Review ({len(flagged)})"):
+                for fc in flagged:
+                    st.warning(
+                        f"**{fc.get('candidate_name')}** — Score: {fc.get('score')}/10 "
+                        f"(`{fc.get('verification_status')}`): {fc.get('reason')}"
+                    )
+
+        comp = rec.get("comparison") or {}
+        if comp.get("summary"):
+            with st.expander("⚖️ Candidate Comparison"):
+                st.write(comp["summary"])
+                for diff in comp.get("score_differences", []):
+                    st.markdown(f"- {diff}")
+
+        iq_map = rec.get("interview_questions") or {}
+        if iq_map:
+            with st.expander("❓ Tailored Interview Questions"):
+                for qset in iq_map.values():
+                    st.markdown(f"**{qset.get('candidate_name')}**")
+                    for q in qset.get("questions", []):
+                        st.markdown(f"- {q}")
+
 # ---------------------------------------------------------------------------
 # OpenRouter LLM Chat Box
 # ---------------------------------------------------------------------------
@@ -109,6 +147,12 @@ if "chat_messages" not in st.session_state:
 for msg in st.session_state.chat_messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if msg.get("tool_calls"):
+            with st.expander(f"🔧 Tools Called by LLM ({len(msg['tool_calls'])})"):
+                for tc in msg["tool_calls"]:
+                    st.markdown(f"- **`{tc.get('tool')}`** args: `{tc.get('arguments')}`")
+                    if tc.get("output_preview"):
+                        st.caption(f"  Output: {tc['output_preview']}")
         if msg.get("citations"):
             with st.expander("Verified Evidence Citations"):
                 for c in msg["citations"]:
@@ -128,6 +172,11 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
         if include_context and "analyses" in st.session_state
         else None
     )
+    job_id = (
+        st.session_state.get("job_id")
+        if include_context
+        else None
+    )
 
     api_messages = [
         {"role": m["role"], "content": m["content"]}
@@ -143,6 +192,7 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
                         "messages": api_messages,
                         "model": chat_model,
                         "analysis_ids": analysis_ids,
+                        "job_id": job_id,
                     },
                     timeout=60.0,
                 )
@@ -150,7 +200,14 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
                 body = resp.json()
                 reply = body["reply"]
                 citations = body.get("citations", [])
+                tool_calls = body.get("tool_calls", [])
                 st.markdown(reply)
+                if tool_calls:
+                    with st.expander(f"🔧 Tools Called by LLM ({len(tool_calls)})"):
+                        for tc in tool_calls:
+                            st.markdown(f"- **`{tc.get('tool')}`** args: `{tc.get('arguments')}`")
+                            if tc.get("output_preview"):
+                                st.caption(f"  Output: {tc['output_preview']}")
                 if citations:
                     with st.expander("Verified Evidence Citations"):
                         for c in citations:
@@ -160,7 +217,12 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
                             else:
                                 st.caption(f"{status} `{c.get('candidate') or 'unknown'} | L{c['line']}`")
                 st.session_state.chat_messages.append(
-                    {"role": "assistant", "content": reply, "citations": citations}
+                    {
+                        "role": "assistant",
+                        "content": reply,
+                        "citations": citations,
+                        "tool_calls": tool_calls,
+                    }
                 )
             except httpx.HTTPStatusError as e:
                 detail = e.response.text

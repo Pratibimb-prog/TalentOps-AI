@@ -69,12 +69,20 @@ CREATE TABLE IF NOT EXISTS agent_evaluations (
 
 CREATE INDEX IF NOT EXISTS idx_agent_evaluations_job_status
     ON agent_evaluations (job_id, verification_status);
+
+CREATE TABLE IF NOT EXISTS recommendations (
+    job_id TEXT PRIMARY KEY,
+    recommendation JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 """
 
 # In-memory fallback stores when DATABASE_URL is not configured
 _job_profiles_mem: Dict[str, Dict[str, Any]] = {}
 _candidate_profiles_mem: Dict[str, Dict[str, Any]] = {}
 _agent_evaluations_mem: Dict[str, Dict[str, Any]] = {}
+_recommendations_mem: Dict[str, Dict[str, Any]] = {}
 
 
 def get_database_url(direct: bool = False) -> Optional[str]:
@@ -372,6 +380,72 @@ def get_verified_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
     return results
 
 
+def get_all_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
+    """Return all evaluations (verified and flagged) for a given job_id."""
+    if not is_db_configured():
+        return [
+            ev for ev in _agent_evaluations_mem.values() if ev.get("job_id") == job_id
+        ]
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT evaluation, verification_status, verification FROM agent_evaluations
+                WHERE job_id = %s
+                ORDER BY score DESC;
+                """,
+                (job_id,),
+            )
+            rows = cur.fetchall()
+    results: List[Dict[str, Any]] = []
+    for ev_data, status, verification in rows:
+        ev = json.loads(ev_data) if isinstance(ev_data, str) else ev_data
+        ev["verification_status"] = status
+        if verification is not None:
+            ev["verification"] = (
+                json.loads(verification) if isinstance(verification, str) else verification
+            )
+        results.append(ev)
+    return results
+
+
+def save_recommendation(job_id: str, recommendation: Dict[str, Any]) -> None:
+    """Persist RecruitmentRecommendation in PostgreSQL (or in-memory fallback)."""
+    if not is_db_configured():
+        _recommendations_mem[job_id] = recommendation
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recommendations (job_id, recommendation, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (job_id) DO UPDATE SET
+                    recommendation = EXCLUDED.recommendation,
+                    updated_at = NOW();
+                """,
+                (job_id, Jsonb(recommendation)),
+            )
+        conn.commit()
+
+
+def get_recommendation(job_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted RecruitmentRecommendation by job_id."""
+    if not is_db_configured():
+        return _recommendations_mem.get(job_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT recommendation FROM recommendations WHERE job_id = %s;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    rec = row[0]
+    return json.loads(rec) if isinstance(rec, str) else rec
+
+
 def save_candidate_profile(profile: Dict[str, Any]) -> None:
     """Persist a structured CandidateProfile in PostgreSQL (or in-memory fallback)."""
     candidate_id = profile["candidate_id"]
@@ -529,6 +603,72 @@ def get_verified_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
     return results
 
 
+def get_all_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
+    """Return all evaluations (verified and flagged) for a given job_id."""
+    if not is_db_configured():
+        return [
+            ev for ev in _agent_evaluations_mem.values() if ev.get("job_id") == job_id
+        ]
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT evaluation, verification_status, verification FROM agent_evaluations
+                WHERE job_id = %s
+                ORDER BY score DESC;
+                """,
+                (job_id,),
+            )
+            rows = cur.fetchall()
+    results: List[Dict[str, Any]] = []
+    for ev_data, status, verification in rows:
+        ev = json.loads(ev_data) if isinstance(ev_data, str) else ev_data
+        ev["verification_status"] = status
+        if verification is not None:
+            ev["verification"] = (
+                json.loads(verification) if isinstance(verification, str) else verification
+            )
+        results.append(ev)
+    return results
+
+
+def save_recommendation(job_id: str, recommendation: Dict[str, Any]) -> None:
+    """Persist RecruitmentRecommendation in PostgreSQL (or in-memory fallback)."""
+    if not is_db_configured():
+        _recommendations_mem[job_id] = recommendation
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recommendations (job_id, recommendation, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (job_id) DO UPDATE SET
+                    recommendation = EXCLUDED.recommendation,
+                    updated_at = NOW();
+                """,
+                (job_id, Jsonb(recommendation)),
+            )
+        conn.commit()
+
+
+def get_recommendation(job_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted RecruitmentRecommendation by job_id."""
+    if not is_db_configured():
+        return _recommendations_mem.get(job_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT recommendation FROM recommendations WHERE job_id = %s;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    rec = row[0]
+    return json.loads(rec) if isinstance(rec, str) else rec
+
+
 def get_candidate_profile_by_hash(
     content_hash: str, extraction_version: str
 ) -> Optional[Dict[str, Any]]:
@@ -665,3 +805,69 @@ def get_verified_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
     for (ev_data,) in rows:
         results.append(json.loads(ev_data) if isinstance(ev_data, str) else ev_data)
     return results
+
+
+def get_all_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
+    """Return all evaluations (verified and flagged) for a given job_id."""
+    if not is_db_configured():
+        return [
+            ev for ev in _agent_evaluations_mem.values() if ev.get("job_id") == job_id
+        ]
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT evaluation, verification_status, verification FROM agent_evaluations
+                WHERE job_id = %s
+                ORDER BY score DESC;
+                """,
+                (job_id,),
+            )
+            rows = cur.fetchall()
+    results: List[Dict[str, Any]] = []
+    for ev_data, status, verification in rows:
+        ev = json.loads(ev_data) if isinstance(ev_data, str) else ev_data
+        ev["verification_status"] = status
+        if verification is not None:
+            ev["verification"] = (
+                json.loads(verification) if isinstance(verification, str) else verification
+            )
+        results.append(ev)
+    return results
+
+
+def save_recommendation(job_id: str, recommendation: Dict[str, Any]) -> None:
+    """Persist RecruitmentRecommendation in PostgreSQL (or in-memory fallback)."""
+    if not is_db_configured():
+        _recommendations_mem[job_id] = recommendation
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recommendations (job_id, recommendation, updated_at)
+                VALUES (%s, %s, NOW())
+                ON CONFLICT (job_id) DO UPDATE SET
+                    recommendation = EXCLUDED.recommendation,
+                    updated_at = NOW();
+                """,
+                (job_id, Jsonb(recommendation)),
+            )
+        conn.commit()
+
+
+def get_recommendation(job_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted RecruitmentRecommendation by job_id."""
+    if not is_db_configured():
+        return _recommendations_mem.get(job_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT recommendation FROM recommendations WHERE job_id = %s;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    rec = row[0]
+    return json.loads(rec) if isinstance(rec, str) else rec

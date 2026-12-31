@@ -53,6 +53,42 @@ class AgentEvaluationResult(BaseModel):
     verification_status: VerificationStatus = VerificationStatus.INCONCLUSIVE
 
 
+class RankedCandidate(BaseModel):
+    rank: int = Field(..., ge=1)
+    candidate_id: str
+    candidate_name: str = ""
+    score: float = Field(..., ge=0.0, le=10.0)
+    verification_status: VerificationStatus
+    matched_count: int = 0
+    partial_count: int = 0
+    missing_count: int = 0
+    ranking_reason: str = ""
+
+
+class CandidateComparison(BaseModel):
+    summary: str
+    candidates_compared: List[str] = Field(default_factory=list)
+    strongest_by_requirement: Dict[str, List[str]] = Field(default_factory=dict)
+    score_differences: List[str] = Field(default_factory=list)
+
+
+class InterviewQuestionSet(BaseModel):
+    candidate_id: str
+    candidate_name: str = ""
+    questions: List[str] = Field(default_factory=list)
+    focus_areas: List[str] = Field(default_factory=list)
+
+
+class RecruitmentRecommendation(BaseModel):
+    job_id: str
+    ranked_candidates: List[RankedCandidate] = Field(default_factory=list)
+    flagged_candidates: List[Dict[str, Any]] = Field(default_factory=list)
+    comparison: CandidateComparison
+    interview_questions: Dict[str, InterviewQuestionSet] = Field(default_factory=dict)
+    recommendation_summary: str
+    human_decision_required: bool = True
+
+
 class SkillEvidence(BaseModel):
     skill: str = Field(..., min_length=1)
     normalized_skill: str = Field(..., min_length=1)
