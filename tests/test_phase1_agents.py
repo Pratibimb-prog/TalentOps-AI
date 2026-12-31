@@ -1,6 +1,7 @@
 """Tests for Phase 1: Job Analysis Agent, Resume Analysis Agent, and LangGraph Orchestrator."""
 from __future__ import annotations
 
+import uuid
 import pytest
 import httpx
 
@@ -90,7 +91,8 @@ async def test_phase1_workflow_jd_and_multiple_resumes():
 @pytest.mark.asyncio
 async def test_phase1_skips_reprocessing_unchanged_resume(monkeypatch):
     init_db()
-    unique_resume = b"Skills:\n- Python, Redis, Docker\nProjects:\n- Unique cache test project 998877\n"
+    unique_token = uuid.uuid4().hex
+    unique_resume = f"Skills:\n- Python, Redis, Docker\nProjects:\n- Unique cache test project {unique_token}\n".encode()
     jd = b"Required:\n- Python\n"
 
     # First run parses and persists

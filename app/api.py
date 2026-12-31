@@ -10,7 +10,7 @@ from .services.roadmap import generate_roadmap
 from .services.chat import chat_with_openrouter
 from .services.db import check_connection, save_evaluation
 from .services.evidence_service import extract_numbered_lines
-from .agents.orchestrator import run_phase1_workflow
+from .agents.orchestrator import run_phase1_workflow, run_phase2_workflow
 
 router = APIRouter()
 
@@ -344,6 +344,57 @@ async def agents_analyze_phase1(
         job_profile=result.get("job_profile", {}),
         candidate_ids=result.get("candidate_ids", []),
         candidate_profiles=result.get("candidate_profiles", {}),
+        errors=result.get("errors", []),
+        execution_status=result.get("execution_status", "unknown"),
+    )
+
+
+class AgentPhase2Response(BaseModel):
+    job_id: str = ""
+    job_profile: Dict[str, Any] = Field(default_factory=dict)
+    candidate_ids: List[str] = Field(default_factory=list)
+    candidate_profiles: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    evaluations: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    verification_results: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    verified_candidate_ids: List[str] = Field(default_factory=list)
+    errors: List[Dict[str, str]] = Field(default_factory=list)
+    execution_status: str
+
+
+@router.post("/agents/evaluate", response_model=AgentPhase2Response)
+async def agents_evaluate_phase2(
+    resume: List[UploadFile] = File(...),
+    job_description: UploadFile = File(...),
+    use_llm: bool = False,
+):
+    """Run Phase 2 LangGraph workflow (Job -> Resume -> Evaluation -> Verification)."""
+    jd_bytes = await job_description.read()
+    jd_input = {
+        "filename": job_description.filename or "job_description.txt",
+        "content": jd_bytes,
+    }
+    resume_inputs = [
+        {"filename": rf.filename or "resume.txt", "content": await rf.read()}
+        for rf in resume
+    ]
+    result = await run_phase2_workflow(
+        jd_document=jd_input,
+        resume_documents=resume_inputs,
+        use_llm=use_llm,
+    )
+    if result.get("execution_status") == "failed_jd_extraction":
+        raise HTTPException(
+            status_code=400,
+            detail=result.get("errors", [{"error": "JD extraction failed"}]),
+        )
+    return AgentPhase2Response(
+        job_id=result.get("job_id", ""),
+        job_profile=result.get("job_profile", {}),
+        candidate_ids=result.get("candidate_ids", []),
+        candidate_profiles=result.get("candidate_profiles", {}),
+        evaluations=result.get("evaluations", {}),
+        verification_results=result.get("verification_results", {}),
+        verified_candidate_ids=result.get("verified_candidate_ids", []),
         errors=result.get("errors", []),
         execution_status=result.get("execution_status", "unknown"),
     )

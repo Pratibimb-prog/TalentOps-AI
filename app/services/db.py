@@ -54,11 +54,27 @@ CREATE TABLE IF NOT EXISTS candidate_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_candidate_profiles_hash_ver
     ON candidate_profiles (content_hash, extraction_version);
+
+CREATE TABLE IF NOT EXISTS agent_evaluations (
+    eval_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    score DOUBLE PRECISION NOT NULL,
+    evaluation JSONB NOT NULL,
+    verification_status TEXT NOT NULL DEFAULT 'inconclusive',
+    verification JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_evaluations_job_status
+    ON agent_evaluations (job_id, verification_status);
 """
 
 # In-memory fallback stores when DATABASE_URL is not configured
 _job_profiles_mem: Dict[str, Dict[str, Any]] = {}
 _candidate_profiles_mem: Dict[str, Dict[str, Any]] = {}
+_agent_evaluations_mem: Dict[str, Dict[str, Any]] = {}
 
 
 def get_database_url(direct: bool = False) -> Optional[str]:
@@ -248,6 +264,114 @@ def get_job_profile(job_id: str) -> Optional[Dict[str, Any]]:
     return json.loads(prof) if isinstance(prof, str) else prof
 
 
+def save_agent_evaluation(eval_data: Dict[str, Any]) -> None:
+    """Persist a Candidate Evaluation Agent result in PostgreSQL (or in-memory fallback)."""
+    eval_id = eval_data["eval_id"]
+    if not is_db_configured():
+        _agent_evaluations_mem[eval_id] = eval_data
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO agent_evaluations (
+                    eval_id, job_id, candidate_id, score, evaluation, verification_status, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (eval_id) DO UPDATE SET
+                    score = EXCLUDED.score,
+                    evaluation = EXCLUDED.evaluation,
+                    verification_status = EXCLUDED.verification_status,
+                    updated_at = NOW();
+                """,
+                (
+                    eval_id,
+                    eval_data["job_id"],
+                    eval_data["candidate_id"],
+                    float(eval_data["score"]),
+                    Jsonb(eval_data),
+                    eval_data.get("verification_status", "inconclusive"),
+                ),
+            )
+        conn.commit()
+
+
+def get_agent_evaluation(eval_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted agent evaluation by eval_id."""
+    if not is_db_configured():
+        return _agent_evaluations_mem.get(eval_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT evaluation, verification_status, verification FROM agent_evaluations WHERE eval_id = %s;",
+                (eval_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    ev_data, status, verification = row
+    if isinstance(ev_data, str):
+        ev_data = json.loads(ev_data)
+    if isinstance(verification, str):
+        verification = json.loads(verification)
+    ev_data["verification_status"] = status
+    if verification is not None:
+        ev_data["verification"] = verification
+    return ev_data
+
+
+def update_agent_verification(
+    eval_id: str,
+    status: str,
+    verification: Dict[str, Any],
+) -> None:
+    """Update the verification status and VerificationResult JSON for an evaluation."""
+    if not is_db_configured():
+        if eval_id in _agent_evaluations_mem:
+            _agent_evaluations_mem[eval_id]["verification_status"] = status
+            _agent_evaluations_mem[eval_id]["verification"] = verification
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE agent_evaluations
+                SET verification_status = %s,
+                    verification = %s,
+                    evaluation = jsonb_set(evaluation, '{verification_status}', to_jsonb(%s::text)),
+                    updated_at = NOW()
+                WHERE eval_id = %s;
+                """,
+                (status, Jsonb(verification), status, eval_id),
+            )
+        conn.commit()
+
+
+def get_verified_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
+    """Return only verified evaluations for a given job_id."""
+    if not is_db_configured():
+        return [
+            ev
+            for ev in _agent_evaluations_mem.values()
+            if ev.get("job_id") == job_id and ev.get("verification_status") == "verified"
+        ]
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT evaluation FROM agent_evaluations
+                WHERE job_id = %s AND verification_status = 'verified'
+                ORDER BY score DESC;
+                """,
+                (job_id,),
+            )
+            rows = cur.fetchall()
+    results: List[Dict[str, Any]] = []
+    for (ev_data,) in rows:
+        results.append(json.loads(ev_data) if isinstance(ev_data, str) else ev_data)
+    return results
+
+
 def save_candidate_profile(profile: Dict[str, Any]) -> None:
     """Persist a structured CandidateProfile in PostgreSQL (or in-memory fallback)."""
     candidate_id = profile["candidate_id"]
@@ -297,6 +421,114 @@ def get_candidate_profile(candidate_id: str) -> Optional[Dict[str, Any]]:
     return json.loads(prof) if isinstance(prof, str) else prof
 
 
+def save_agent_evaluation(eval_data: Dict[str, Any]) -> None:
+    """Persist a Candidate Evaluation Agent result in PostgreSQL (or in-memory fallback)."""
+    eval_id = eval_data["eval_id"]
+    if not is_db_configured():
+        _agent_evaluations_mem[eval_id] = eval_data
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO agent_evaluations (
+                    eval_id, job_id, candidate_id, score, evaluation, verification_status, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (eval_id) DO UPDATE SET
+                    score = EXCLUDED.score,
+                    evaluation = EXCLUDED.evaluation,
+                    verification_status = EXCLUDED.verification_status,
+                    updated_at = NOW();
+                """,
+                (
+                    eval_id,
+                    eval_data["job_id"],
+                    eval_data["candidate_id"],
+                    float(eval_data["score"]),
+                    Jsonb(eval_data),
+                    eval_data.get("verification_status", "inconclusive"),
+                ),
+            )
+        conn.commit()
+
+
+def get_agent_evaluation(eval_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted agent evaluation by eval_id."""
+    if not is_db_configured():
+        return _agent_evaluations_mem.get(eval_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT evaluation, verification_status, verification FROM agent_evaluations WHERE eval_id = %s;",
+                (eval_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    ev_data, status, verification = row
+    if isinstance(ev_data, str):
+        ev_data = json.loads(ev_data)
+    if isinstance(verification, str):
+        verification = json.loads(verification)
+    ev_data["verification_status"] = status
+    if verification is not None:
+        ev_data["verification"] = verification
+    return ev_data
+
+
+def update_agent_verification(
+    eval_id: str,
+    status: str,
+    verification: Dict[str, Any],
+) -> None:
+    """Update the verification status and VerificationResult JSON for an evaluation."""
+    if not is_db_configured():
+        if eval_id in _agent_evaluations_mem:
+            _agent_evaluations_mem[eval_id]["verification_status"] = status
+            _agent_evaluations_mem[eval_id]["verification"] = verification
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE agent_evaluations
+                SET verification_status = %s,
+                    verification = %s,
+                    evaluation = jsonb_set(evaluation, '{verification_status}', to_jsonb(%s::text)),
+                    updated_at = NOW()
+                WHERE eval_id = %s;
+                """,
+                (status, Jsonb(verification), status, eval_id),
+            )
+        conn.commit()
+
+
+def get_verified_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
+    """Return only verified evaluations for a given job_id."""
+    if not is_db_configured():
+        return [
+            ev
+            for ev in _agent_evaluations_mem.values()
+            if ev.get("job_id") == job_id and ev.get("verification_status") == "verified"
+        ]
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT evaluation FROM agent_evaluations
+                WHERE job_id = %s AND verification_status = 'verified'
+                ORDER BY score DESC;
+                """,
+                (job_id,),
+            )
+            rows = cur.fetchall()
+    results: List[Dict[str, Any]] = []
+    for (ev_data,) in rows:
+        results.append(json.loads(ev_data) if isinstance(ev_data, str) else ev_data)
+    return results
+
+
 def get_candidate_profile_by_hash(
     content_hash: str, extraction_version: str
 ) -> Optional[Dict[str, Any]]:
@@ -325,3 +557,111 @@ def get_candidate_profile_by_hash(
         return None
     prof = row[0]
     return json.loads(prof) if isinstance(prof, str) else prof
+
+
+def save_agent_evaluation(eval_data: Dict[str, Any]) -> None:
+    """Persist a Candidate Evaluation Agent result in PostgreSQL (or in-memory fallback)."""
+    eval_id = eval_data["eval_id"]
+    if not is_db_configured():
+        _agent_evaluations_mem[eval_id] = eval_data
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO agent_evaluations (
+                    eval_id, job_id, candidate_id, score, evaluation, verification_status, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (eval_id) DO UPDATE SET
+                    score = EXCLUDED.score,
+                    evaluation = EXCLUDED.evaluation,
+                    verification_status = EXCLUDED.verification_status,
+                    updated_at = NOW();
+                """,
+                (
+                    eval_id,
+                    eval_data["job_id"],
+                    eval_data["candidate_id"],
+                    float(eval_data["score"]),
+                    Jsonb(eval_data),
+                    eval_data.get("verification_status", "inconclusive"),
+                ),
+            )
+        conn.commit()
+
+
+def get_agent_evaluation(eval_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted agent evaluation by eval_id."""
+    if not is_db_configured():
+        return _agent_evaluations_mem.get(eval_id)
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT evaluation, verification_status, verification FROM agent_evaluations WHERE eval_id = %s;",
+                (eval_id,),
+            )
+            row = cur.fetchone()
+    if not row:
+        return None
+    ev_data, status, verification = row
+    if isinstance(ev_data, str):
+        ev_data = json.loads(ev_data)
+    if isinstance(verification, str):
+        verification = json.loads(verification)
+    ev_data["verification_status"] = status
+    if verification is not None:
+        ev_data["verification"] = verification
+    return ev_data
+
+
+def update_agent_verification(
+    eval_id: str,
+    status: str,
+    verification: Dict[str, Any],
+) -> None:
+    """Update the verification status and VerificationResult JSON for an evaluation."""
+    if not is_db_configured():
+        if eval_id in _agent_evaluations_mem:
+            _agent_evaluations_mem[eval_id]["verification_status"] = status
+            _agent_evaluations_mem[eval_id]["verification"] = verification
+        return
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE agent_evaluations
+                SET verification_status = %s,
+                    verification = %s,
+                    evaluation = jsonb_set(evaluation, '{verification_status}', to_jsonb(%s::text)),
+                    updated_at = NOW()
+                WHERE eval_id = %s;
+                """,
+                (status, Jsonb(verification), status, eval_id),
+            )
+        conn.commit()
+
+
+def get_verified_evaluations_for_job(job_id: str) -> List[Dict[str, Any]]:
+    """Return only verified evaluations for a given job_id."""
+    if not is_db_configured():
+        return [
+            ev
+            for ev in _agent_evaluations_mem.values()
+            if ev.get("job_id") == job_id and ev.get("verification_status") == "verified"
+        ]
+    with _connect(direct=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT evaluation FROM agent_evaluations
+                WHERE job_id = %s AND verification_status = 'verified'
+                ORDER BY score DESC;
+                """,
+                (job_id,),
+            )
+            rows = cur.fetchall()
+    results: List[Dict[str, Any]] = []
+    for (ev_data,) in rows:
+        results.append(json.loads(ev_data) if isinstance(ev_data, str) else ev_data)
+    return results

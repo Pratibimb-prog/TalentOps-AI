@@ -14,6 +14,45 @@ class ConfidenceLevel(str, Enum):
     LOW = "low"
 
 
+class VerificationStatus(str, Enum):
+    VERIFIED = "verified"
+    REQUIRES_REVIEW = "requires_review"
+    INCONCLUSIVE = "inconclusive"
+
+
+class VerificationFlag(BaseModel):
+    flag_type: str
+    claim: str
+    message: str
+
+
+class VerificationResult(BaseModel):
+    eval_id: str
+    candidate_id: str
+    status: VerificationStatus
+    verified_claims: List[str] = Field(default_factory=list)
+    unsupported_claims: List[str] = Field(default_factory=list)
+    flags: List[VerificationFlag] = Field(default_factory=list)
+    summary: str
+    eligible_for_verified_ranking: bool = False
+
+
+class AgentEvaluationResult(BaseModel):
+    eval_id: str
+    job_id: str
+    candidate_id: str
+    candidate_name: str = ""
+    score: float = Field(..., ge=0.0, le=10.0)
+    matched_requirements: List[str] = Field(default_factory=list)
+    partially_matched_requirements: List[str] = Field(default_factory=list)
+    missing_requirements: List[str] = Field(default_factory=list)
+    strengths: List[str] = Field(default_factory=list)
+    weaknesses: List[str] = Field(default_factory=list)
+    explanation: str
+    details: Dict[str, Any] = Field(default_factory=dict)
+    verification_status: VerificationStatus = VerificationStatus.INCONCLUSIVE
+
+
 class SkillEvidence(BaseModel):
     skill: str = Field(..., min_length=1)
     normalized_skill: str = Field(..., min_length=1)
@@ -74,9 +113,12 @@ class RecruitmentState(TypedDict, total=False):
     candidate_ids: List[str]
     candidate_profiles: Dict[str, Dict[str, Any]]
 
-    # Future phases (reserved in shared state)
+    # Phase 2 outputs
     evaluations: Dict[str, Dict[str, Any]]
     verification_results: Dict[str, Dict[str, Any]]
+    verified_candidate_ids: List[str]
+
+    # Future phase (reserved in shared state)
     rankings: List[Dict[str, Any]]
     recommendations: Dict[str, Any]
 
