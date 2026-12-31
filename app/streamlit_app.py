@@ -54,7 +54,7 @@ if "analyses" in st.session_state and "scores" in st.session_state:
 
     st.success(f"Analysed and scored {len(analyses)} candidate(s)")
 
-    st.subheader("🏆 Candidate Rankings")
+    st.subheader("Candidate Rankings")
     for rank, s in enumerate(scores, 1):
         label = s.get("candidate") or s["analysis_id"]
         details = s["details"]
@@ -81,20 +81,20 @@ if "analyses" in st.session_state and "scores" in st.session_state:
                         st.caption(f"  [{ev['section']}] \"{ev['text']}\"")
             st.json(details)
 
-    st.subheader("📄 Extracted Candidate Data")
+    st.subheader("Extracted Candidate Data")
     for a in analyses:
-        with st.expander(f"📄 {a['candidate'] or a['analysis_id']}"):
+        with st.expander(f"{a['candidate'] or a['analysis_id']}"):
             st.json(a["data"])
 
     rec = st.session_state.get("recommendations") or {}
     if rec:
-        st.subheader("📋 Advisory Recommendation (Human Review Required)")
+        st.subheader("Advisory Recommendation (Human Review Required)")
         if rec.get("recommendation_summary"):
             st.info(rec["recommendation_summary"])
 
         flagged = rec.get("flagged_candidates") or []
         if flagged:
-            with st.expander(f"⚠️ Flagged for Recruiter Review ({len(flagged)})"):
+            with st.expander(f"Flagged for Recruiter Review ({len(flagged)})"):
                 for fc in flagged:
                     st.warning(
                         f"**{fc.get('candidate_name')}** — Score: {fc.get('score')}/10 "
@@ -103,14 +103,14 @@ if "analyses" in st.session_state and "scores" in st.session_state:
 
         comp = rec.get("comparison") or {}
         if comp.get("summary"):
-            with st.expander("⚖️ Candidate Comparison"):
+            with st.expander("Candidate Comparison"):
                 st.write(comp["summary"])
                 for diff in comp.get("score_differences", []):
                     st.markdown(f"- {diff}")
 
         iq_map = rec.get("interview_questions") or {}
         if iq_map:
-            with st.expander("❓ Tailored Interview Questions"):
+            with st.expander("Tailored Interview Questions"):
                 for qset in iq_map.values():
                     st.markdown(f"**{qset.get('candidate_name')}**")
                     for q in qset.get("questions", []):
@@ -120,7 +120,7 @@ if "analyses" in st.session_state and "scores" in st.session_state:
 # OpenRouter LLM Chat Box
 # ---------------------------------------------------------------------------
 st.divider()
-st.subheader("💬 Chat with AI (OpenRouter)")
+st.subheader("Chat with AI (OpenRouter)")
 
 col1, col2, col3 = st.columns([3, 2, 1])
 with col1:
@@ -148,7 +148,7 @@ for msg in st.session_state.chat_messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg.get("tool_calls"):
-            with st.expander(f"🔧 Tools Called by LLM ({len(msg['tool_calls'])})"):
+            with st.expander(f"Tools Called by LLM ({len(msg['tool_calls'])})"):
                 for tc in msg["tool_calls"]:
                     st.markdown(f"- **`{tc.get('tool')}`** args: `{tc.get('arguments')}`")
                     if tc.get("output_preview"):
@@ -156,11 +156,11 @@ for msg in st.session_state.chat_messages:
         if msg.get("citations"):
             with st.expander("Verified Evidence Citations"):
                 for c in msg["citations"]:
-                    status = "✓" if c.get("verified") else "⚠ unverified"
+                    status = "verified" if c.get("verified") else "unverified"
                     if c.get("verified"):
-                        st.caption(f"{status} `{c['candidate']} | {c['section']} | L{c['line']}`: \"{c['text']}\"")
+                        st.caption(f"[{status}] `{c['candidate']} | {c['section']} | L{c['line']}`: \"{c['text']}\"")
                     else:
-                        st.caption(f"{status} `{c.get('candidate') or 'unknown'} | L{c['line']}`")
+                        st.caption(f"[{status}] `{c.get('candidate') or 'unknown'} | L{c['line']}`")
 
 if prompt := st.chat_input("Ask a question or discuss the candidates..."):
     st.session_state.chat_messages.append({"role": "user", "content": prompt})
@@ -203,7 +203,7 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
                 tool_calls = body.get("tool_calls", [])
                 st.markdown(reply)
                 if tool_calls:
-                    with st.expander(f"🔧 Tools Called by LLM ({len(tool_calls)})"):
+                    with st.expander(f"Tools Called by LLM ({len(tool_calls)})"):
                         for tc in tool_calls:
                             st.markdown(f"- **`{tc.get('tool')}`** args: `{tc.get('arguments')}`")
                             if tc.get("output_preview"):
@@ -211,11 +211,11 @@ if prompt := st.chat_input("Ask a question or discuss the candidates..."):
                 if citations:
                     with st.expander("Verified Evidence Citations"):
                         for c in citations:
-                            status = "✓" if c.get("verified") else "⚠ unverified"
+                            status = "verified" if c.get("verified") else "unverified"
                             if c.get("verified"):
-                                st.caption(f"{status} `{c['candidate']} | {c['section']} | L{c['line']}`: \"{c['text']}\"")
+                                st.caption(f"[{status}] `{c['candidate']} | {c['section']} | L{c['line']}`: \"{c['text']}\"")
                             else:
-                                st.caption(f"{status} `{c.get('candidate') or 'unknown'} | L{c['line']}`")
+                                st.caption(f"[{status}] `{c.get('candidate') or 'unknown'} | L{c['line']}`")
                 st.session_state.chat_messages.append(
                     {
                         "role": "assistant",
